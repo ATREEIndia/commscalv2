@@ -1349,12 +1349,12 @@ export default function PostDetail({ postId, user, onClose }: Props) {
                       {post.sourceFileUrl}
                     </a>
                   ) : (
-                    <p className="text-sm text-gray-400 italic">No source file added.</p>
+                    <p onClick={() => { setSourceDraft(post.sourceFileUrl || ''); setSourceError(''); setEditingSource(true) }}  className="text-sm text-gray-400 italic">No source file added.</p>
                   )}
                   <button
                     onClick={() => { setSourceDraft(post.sourceFileUrl || ''); setSourceError(''); setEditingSource(true) }}
                     disabled={uploadingSource}
-                    className="text-gray-300 hover:text-gray-600 flex-shrink-0 text-base disabled:opacity-40"
+                    className="text-red-800 cursor-pointer hover:text-gray-600 flex-shrink-0 text-base disabled:opacity-40"
                     title="Paste source file link"
                   >
                     ✎
