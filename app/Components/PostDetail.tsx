@@ -1463,18 +1463,23 @@ export default function PostDetail({ postId, user, onClose }: Props) {
               </p>
             )}
 
-            {/* Assignee-only: revert to draft + delete */}
+            {/* Revert to draft: assignee, or an admin (even once posted) */}
+            {(isAssignee || (isAdmin && !readOnly)) && post.status !== 'draft' && (
+              <button
+                onClick={() => {
+                  if (post.status === 'posted' && !window.confirm('This post is marked as Posted. Move it back to Draft? Its approvals will be cleared.')) return
+                  setStatus('draft')
+                }}
+                disabled={!!statusSaving}
+                className="px-4 py-2 rounded-xl text-sm font-medium border bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {statusSaving === 'draft' ? 'Updating…' : 'Revert to Draft'}
+              </button>
+            )}
+
+            {/* Assignee-only: delete */}
             {isAssignee && (
               <>
-                {post.status !== 'draft' && (
-                  <button
-                    onClick={() => setStatus('draft')}
-                    disabled={!!statusSaving}
-                    className="px-4 py-2 rounded-xl text-sm font-medium border bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    {statusSaving === 'draft' ? 'Updating…' : 'Revert to Draft'}
-                  </button>
-                )}
                 <button
                   onClick={() => setShowDeleteConfirm(true)}
                   className="px-4 py-2 rounded-xl text-sm font-medium border bg-red-50 text-red-600 border-red-200 hover:bg-red-100 transition-all"
@@ -1698,18 +1703,23 @@ export default function PostDetail({ postId, user, onClose }: Props) {
               </p>
             )}
 
-            {/* Assignee-only: revert to draft + delete */}
+            {/* Revert to draft: assignee, or an admin (even once posted) */}
+            {(isAssignee || (isAdmin && !readOnly)) && post.status !== 'draft' && (
+              <button
+                onClick={() => {
+                  if (post.status === 'posted' && !window.confirm('This post is marked as Posted. Move it back to Draft? Its approvals will be cleared.')) return
+                  setStatus('draft')
+                }}
+                disabled={!!statusSaving}
+                className="px-4 py-2 rounded-xl text-sm font-medium border bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
+              >
+                {statusSaving === 'draft' ? 'Updating…' : 'Revert to Draft'}
+              </button>
+            )}
+
+            {/* Assignee-only: delete */}
             {isAssignee && (
               <>
-                {post.status !== 'draft' && (
-                  <button
-                    onClick={() => setStatus('draft')}
-                    disabled={!!statusSaving}
-                    className="px-4 py-2 rounded-xl text-sm font-medium border bg-gray-50 text-gray-600 border-gray-200 hover:bg-gray-100 transition-all disabled:opacity-40 disabled:cursor-not-allowed"
-                  >
-                    {statusSaving === 'draft' ? 'Updating…' : 'Revert to Draft'}
-                  </button>
-                )}
                 <button
                   onClick={() => setShowDeleteConfirm(true)}
                   className="px-4 py-2 rounded-xl text-sm font-medium border bg-red-50 text-red-600 border-red-200 hover:bg-red-100 transition-all"
