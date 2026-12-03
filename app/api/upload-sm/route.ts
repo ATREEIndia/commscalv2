@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { google } from 'googleapis'
 import { Readable } from 'stream'
+import { findOrCreatePostFolder, folderUrl, getSmDrive, isAdminOrEditor } from '../../../lib/smDrive'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -11,15 +11,15 @@ const ALLOWED_TYPES = [
 ]
 const MAX_IMAGE_SIZE = 10 * 1024 * 1024 // 10 MB
 const MAX_VIDEO_SIZE = 25 * 1024 * 1024 // 25 MB
+// Source files (kind=source): any type, admins/editors only, not made public.
+const MAX_SOURCE_SIZE = 25 * 1024 * 1024 // 25 MB
 
 export async function POST(req: NextRequest) {
-  const FOLDER_ID    = process.env.GOOGLE_DRIVE_FOLDER_ID_SM
-  const CLIENT_EMAIL = process.env.GOOGLE_DRIVE_EMAIL
-  const PRIVATE_KEY  = process.env.GOOGLE_DRIVE_PRIVATE_KEY
-
-  if (!FOLDER_ID || !CLIENT_EMAIL || !PRIVATE_KEY) {
+  const sm = getSmDrive()
+  if (!sm) {
     return NextResponse.json({ error: 'Missing env variables' }, { status: 500 })
   }
+  const { drive, parentId } = sm
 
   try {
     const formData  = await req.formData()
@@ -32,60 +32,52 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: 'Missing required fields (file, fileName, postId, postTitle)' }, { status: 400 })
     }
 
-    if (!ALLOWED_TYPES.includes(file.type)) {
+    const isSource = formData.get('kind') === 'source'
+    if (isSource) {
+      if (!(await isAdminOrEditor(req))) {
+        return NextResponse.json({ error: 'Only admins and editors can upload source files.' }, { status: 403 })
+      }
+    } else if (!ALLOWED_TYPES.includes(file.type)) {
       return NextResponse.json({ error: `File type "${file.type}" is not allowed. Use PNG, JPEG, WebP, GIF, MP4, MOV or WebM.` }, { status: 400 })
     }
 
-    const isVideo = file.type.startsWith('video/')
-    const maxSize = isVideo ? MAX_VIDEO_SIZE : MAX_IMAGE_SIZE
+    const isVideo = !isSource && file.type.startsWith('video/')
+    const maxSize = isSource ? MAX_SOURCE_SIZE : isVideo ? MAX_VIDEO_SIZE : MAX_IMAGE_SIZE
     if (file.size > maxSize) {
+      if (isSource) {
+        // Hand back the folder so the file can be put there directly.
+        const folderId = await findOrCreatePostFolder(drive, parentId, postId, postTitle)
+        return NextResponse.json({
+          error: 'Source file is over 25 MB. Upload it to the Drive folder and paste its link instead.',
+          folderUrl: folderUrl(folderId),
+        }, { status: 400 })
+      }
       return NextResponse.json({ error: 'File exceeds size limit' }, { status: 400 })
     }
 
-    const auth = new google.auth.GoogleAuth({
-      credentials: { client_email: CLIENT_EMAIL, private_key: PRIVATE_KEY },
-      scopes: ['https://www.googleapis.com/auth/drive.file'],
-    })
-    const drive = google.drive({ version: 'v3', auth })
-
     // ── Find or create the post subfolder ────────────────────────────────────
-    // Sanitize postId for Drive query (Firestore IDs are alphanumeric + hyphen, but be safe)
-    const safePostId = postId.replace(/\\/g, '\\\\').replace(/'/g, "\\'")
-    const searchRes = await drive.files.list({
-      // No parent constraint: includeItemsFromAllDrives requires omitting 'in parents' for Shared Drives
-      q: `name contains '${safePostId}_' and mimeType='application/vnd.google-apps.folder' and trashed=false`,
-      fields: 'files(id, name)',
-      spaces: 'drive',
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-    })
-
-    let folderId: string
-    if (searchRes.data.files && searchRes.data.files.length > 0) {
-      folderId = searchRes.data.files[0].id!
-    } else {
-      const folderRes = await drive.files.create({
-        requestBody: {
-          name: `${postId}_${postTitle}`,
-          mimeType: 'application/vnd.google-apps.folder',
-          parents: [FOLDER_ID],
-        },
-        fields: 'id',
-        supportsAllDrives: true,
-      })
-      folderId = folderRes.data.id!
-    }
+    const folderId = await findOrCreatePostFolder(drive, parentId, postId, postTitle)
 
     // ── Upload the file ───────────────────────────────────────────────────────
     const buffer    = Buffer.from(await file.arrayBuffer())
     const uploadRes = await drive.files.create({
       supportsAllDrives: true,
       requestBody: { name: fileName, parents: [folderId] },
-      media: { mimeType: file.type, body: Readable.from(buffer) },
+      media: { mimeType: file.type || 'application/octet-stream', body: Readable.from(buffer) },
       fields: 'id, name, webViewLink',
     })
 
     const uploaded = uploadRes.data
+
+    // Source files keep the folder's own sharing; they aren't made public.
+    if (isSource) {
+      return NextResponse.json({
+        fileID:   uploaded.id,
+        filename: uploaded.name,
+        filelink: uploaded.webViewLink,
+        folderID: folderId,
+      }, { status: 200 })
+    }
 
     // ── Make file publicly readable so thumbnails work ────────────────────────
     await drive.permissions.create({

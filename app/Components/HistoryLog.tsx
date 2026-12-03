@@ -22,6 +22,8 @@ function eventLabel(event: HistoryEvent): string {
       return 'Edited body copy'
     case 'doc_url_edit':
       return 'Updated document URL'
+    case 'source_file_edit':
+      return 'Updated the source file'
     case 'image_added':
       return 'Added an image'
     case 'image_removed':

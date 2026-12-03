@@ -259,6 +259,14 @@ export default function PostDetail({ postId, user, onClose }: Props) {
   const [imagesDraft, setImagesDraft] = useState<string[]>([])
   const [editingDocUrl, setEditingDocUrl] = useState(false)
   const [docUrlDraft, setDocUrlDraft] = useState('')
+  const [editingSource, setEditingSource] = useState(false)
+  const [sourceDraft, setSourceDraft] = useState('')
+  const [uploadingSource, setUploadingSource] = useState(false)
+  const [sourceError, setSourceError] = useState('')
+  const [sourceTooLarge, setSourceTooLarge] = useState(false)
+  const [postFolderUrl, setPostFolderUrl] = useState('')
+  const [openingFolder, setOpeningFolder] = useState(false)
+  const sourceInputRef = useRef<HTMLInputElement>(null)
   const [saving, setSaving] = useState(false)
   const [approving, setApproving] = useState(false)
   const [statusSaving, setStatusSaving] = useState<SMPost['status'] | null>(null)
@@ -384,6 +392,9 @@ export default function PostDetail({ postId, user, onClose }: Props) {
     ? post.assignedTo === user?.email
     : post.createdBy?.uid === user?.uid)
   const isAdmin = users.find((u) => u.email === user?.email)?.role === 'admin'
+  // Source file field: admins and editors.
+  const myRole = String(users.find((u) => u.email === user?.email)?.role ?? '').toLowerCase()
+  const canManageSource = !readOnly && (myRole === 'admin' || myRole === 'editor')
   const cfg = STATUS_CFG[post.status] ?? STATUS_CFG.draft
   const myApproval = (post.approvedBy || []).find((a) => a.uid === user?.uid)
   const hasApproval = (post.approvedBy?.length ?? 0) > 0
@@ -627,6 +638,91 @@ export default function PostDetail({ postId, user, onClose }: Props) {
       setEditingDocUrl(false)
     } finally {
       setSaving(false)
+    }
+  }
+
+  // ── Source file (admins only) ────────────────────────────────────────────────
+  // The URL itself isn't written to history, which every viewer can read.
+  const saveSourceUrl = async (url: string) => {
+    const trimmed = url.trim()
+    if (trimmed === (post.sourceFileUrl || '')) { setEditingSource(false); return }
+    setSaving(true)
+    setSourceError('')
+    try {
+      await updateDoc(doc(firestore, 'posts', postId), { sourceFileUrl: trimmed ? trimmed : deleteField() })
+      await log('source_file_edit')
+      setEditingSource(false)
+    } catch (err) {
+      console.error('Saving source file failed:', err)
+      setSourceError('Could not save the source file link. Please try again.')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  // Opens the post's Drive folder (created if needed), for files too large to upload here.
+  // The tab is opened before the request so the browser doesn't block it as a popup.
+  const openPostFolder = async () => {
+    if (postFolderUrl) { window.open(postFolderUrl, '_blank', 'noopener'); return }
+    const tab = window.open('', '_blank')
+    setOpeningFolder(true)
+    try {
+      const idToken = await auth.currentUser?.getIdToken()
+      const res = await fetch('/api/sm-folder', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}) },
+        body: JSON.stringify({ postId, postTitle: post.title || 'untitled' }),
+      })
+      const data = await res.json().catch(() => ({} as Record<string, unknown>))
+      if (!res.ok || !data.url) throw new Error((data.error as string) || 'Could not open the Drive folder.')
+      setPostFolderUrl(data.url as string)
+      if (tab) { tab.opener = null; tab.location.href = data.url as string } else window.open(data.url as string, '_blank', 'noopener')
+    } catch (err) {
+      tab?.close()
+      setSourceError(err instanceof Error ? err.message : 'Could not open the Drive folder.')
+    } finally {
+      setOpeningFolder(false)
+    }
+  }
+
+  // Uploads into the post's Drive folder (same one as the images), then saves the link.
+  const uploadSource = async (file: File) => {
+    setSourceTooLarge(false)
+    if (file.size > 25 * 1024 * 1024) {
+      setSourceTooLarge(true)
+      setSourceError(`This file is ${(file.size / (1024 * 1024)).toFixed(1)} MB, over the 25 MB upload limit. Put it in the post's Drive folder, then paste its link with ✎.`)
+      return
+    }
+    setUploadingSource(true)
+    setSourceError('')
+    try {
+      const idToken = await auth.currentUser?.getIdToken()
+      const fd = new FormData()
+      fd.append('file', file)
+      fd.append('fileName', file.name)
+      fd.append('postId', postId)
+      fd.append('postTitle', post.title || 'untitled')
+      fd.append('kind', 'source')
+      const res = await fetch('/api/upload-sm', {
+        method: 'POST',
+        body: fd,
+        headers: idToken ? { Authorization: `Bearer ${idToken}` } : {},
+      })
+      const data = await res.json().catch(() => ({} as Record<string, unknown>))
+      if (!res.ok || !data.filelink) {
+        // Too large for the server (its own limit, or the hosting request limit): point to the folder.
+        if (res.status === 413 || data.folderUrl) {
+          if (data.folderUrl) setPostFolderUrl(data.folderUrl as string)
+          setSourceTooLarge(true)
+          throw new Error("This file is too large to upload here. Put it in the post's Drive folder, then paste its link with ✎.")
+        }
+        throw new Error((data.error as string) || `Upload failed (HTTP ${res.status})`)
+      }
+      await saveSourceUrl(data.filelink as string)
+    } catch (err) {
+      setSourceError(err instanceof Error ? err.message : 'Upload failed. Please try again.')
+    } finally {
+      setUploadingSource(false)
     }
   }
 
@@ -1215,6 +1311,92 @@ export default function PostDetail({ postId, user, onClose }: Props) {
               </div>
             )}
           </div>
+
+          {/* Source file — admins and editors only */}
+          {canManageSource && (
+            <div className="sm:col-span-2">
+              <p className="text-[10px] font-semibold text-gray-400 uppercase tracking-widest mb-1">
+                Source file <span className="normal-case tracking-normal font-normal">(admins &amp; editors only)</span>
+              </p>
+              {editingSource ? (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <input
+                    className="flex-1 min-w-0 border border-blue-300 rounded-lg px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-blue-300"
+                    placeholder="Paste the source file link (Drive, Canva, Figma…)"
+                    value={sourceDraft}
+                    onChange={(e) => setSourceDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') saveSourceUrl(sourceDraft)
+                      if (e.key === 'Escape') setEditingSource(false)
+                    }}
+                    autoFocus
+                  />
+                  <button
+                    onClick={() => saveSourceUrl(sourceDraft)}
+                    disabled={saving}
+                    className="text-xs bg-blue-600 text-white px-3 py-1.5 rounded-lg hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    Save
+                  </button>
+                  <button onClick={() => setEditingSource(false)} className="text-xs text-gray-400 hover:text-gray-600">
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2 flex-wrap">
+                  {post.sourceFileUrl ? (
+                    <a href={post.sourceFileUrl} target="_blank" rel="noopener noreferrer" className="text-sm text-blue-600 hover:underline break-all">
+                      {post.sourceFileUrl}
+                    </a>
+                  ) : (
+                    <p className="text-sm text-gray-400 italic">No source file added.</p>
+                  )}
+                  <button
+                    onClick={() => { setSourceDraft(post.sourceFileUrl || ''); setSourceError(''); setEditingSource(true) }}
+                    disabled={uploadingSource}
+                    className="text-gray-300 hover:text-gray-600 flex-shrink-0 text-base disabled:opacity-40"
+                    title="Paste source file link"
+                  >
+                    ✎
+                  </button>
+                  <button
+                    onClick={() => { if (sourceInputRef.current) { sourceInputRef.current.value = ''; sourceInputRef.current.click() } }}
+                    disabled={uploadingSource || saving}
+                    className="text-xs border border-gray-200 text-gray-600 px-2.5 py-1 rounded-lg hover:bg-gray-50 disabled:opacity-50 flex-shrink-0"
+                  >
+                    {uploadingSource ? 'Uploading…' : post.sourceFileUrl ? 'Replace' : 'Upload'}
+                  </button>
+                  <button
+                    onClick={openPostFolder}
+                    disabled={openingFolder}
+                    className="text-xs text-blue-600 hover:underline disabled:opacity-50 flex-shrink-0"
+                    title="Open this post's Drive folder, e.g. for files over 25 MB"
+                  >
+                    {openingFolder ? 'Opening…' : 'Drive folder ↗'}
+                  </button>
+                  <input
+                    ref={sourceInputRef}
+                    type="file"
+                    className="hidden"
+                    onChange={(e) => { const f = e.target.files?.[0]; if (f) uploadSource(f) }}
+                  />
+                </div>
+              )}
+              {sourceError && (
+                <p className="mt-1 text-xs text-red-600">
+                  {sourceError}
+                  {sourceTooLarge && (
+                    <>
+                      {' '}
+                      <button onClick={openPostFolder} disabled={openingFolder} className="text-blue-600 hover:underline disabled:opacity-50">
+                        Open Drive folder ↗
+                      </button>
+                    </>
+                  )}
+                </p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* ── Remarks ── */}

@@ -22,6 +22,8 @@ export type SMPost = {
   bodyCopy: string
   images: string[]
   docUrl?: string
+  /** Link to the post's source/design file (Drive). Shown to admins only. */
+  sourceFileUrl?: string
   scheduledAt: Timestamp
   status: PostStatus
   createdBy: PostActor
@@ -67,6 +69,7 @@ export type HistoryEventType =
   | 'image_removed'
   | 'image_reordered'
   | 'doc_url_edit'
+  | 'source_file_edit'
   | 'schedule_changed'
   | 'status_changed'
   | 'approved'
