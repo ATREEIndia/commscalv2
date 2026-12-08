@@ -44,8 +44,14 @@ const MERGED_SECTIONS: Record<string, string> = {
     'Talk@ATREE': 'Announcement',
     'Video': 'Announcement',
     'Awards and Recognitions': 'Announcement',
+    'Podcast': 'Featured Popular Article', // shown under "Featuring ATREE"
 }
 const sectionOf = (category?: string) => (category && MERGED_SECTIONS[category]) || category || 'Uncategorised'
+// Heading shown for a section when it differs from the stored category name.
+const SECTION_LABELS: Record<string, string> = {
+    'Featured Popular Article': 'Featuring ATREE',
+}
+const sectionLabel = (section: string) => SECTION_LABELS[section] ?? section
 
 // Google Drive share links aren't image URLs; use Drive's thumbnail endpoint instead.
 const imageSrc = (url?: string) => {
@@ -446,7 +452,7 @@ const Page = () => {
                                                         title={viewOnly ? undefined : 'Click to edit'}
                                                     >
                                                         <span className='block text-sm text-gray-800 truncate'>{renderFormatted(item.title)}</span>
-                                                        <span className='block text-[11px] text-gray-500'>{sectionOf(item.category)}</span>
+                                                        <span className='block text-[11px] text-gray-500'>{sectionLabel(sectionOf(item.category))}</span>
                                                     </button>
                                                     {!viewOnly && <button
                                                         type='button'
@@ -500,7 +506,7 @@ const Page = () => {
                                         {groups.map(([category, list]) => (
                                             <div key={category} className='px-3 sm:px-[15px] py-5'>
                                                 <h3 className='px-[15px] text-white text-lg sm:text-[22px] leading-normal' style={{ backgroundColor: NL.accent }}>
-                                                    {category}
+                                                    {sectionLabel(category)}
                                                 </h3>
                                                 {/* Two items per row; a lone item (or one marked single) spans the row, like the email */}
                                                 {chunkRows(list).map((row, r) => (

@@ -122,18 +122,79 @@ export default function UpcomingEnvDays({ days, isAdmin, currentUserEmail }: Pro
 
   const today = useMemo(() => new Date(), [])
 
+  // Search + category filter (applies to both the upcoming list and the edit list).
+  const [search, setSearch] = useState('')
+  const [categoryFilter, setCategoryFilter] = useState('') // '' = all, '__none' = uncategorised
+  const query = search.trim().toLowerCase()
+  const isFiltering = !!query || !!categoryFilter
+
+  const categoryOptions = useMemo(() => {
+    const set = new Set<string>(ENV_DAY_CATEGORIES)
+    days.forEach((d) => { if (d.category) set.add(d.category) })
+    return [...set]
+  }, [days])
+
+  const matches = (d: EnvDay) => {
+    if (categoryFilter === '__none' ? !!d.category : categoryFilter && d.category !== categoryFilter) return false
+    if (!query) return true
+    return [d.name, d.description, d.category, formatShortDate(d.month, d.day)]
+      .some((v) => v && String(v).toLowerCase().includes(query))
+  }
+
   const upcoming = useMemo(() => {
     return days
+      .filter(matches)
       .map((d) => ({ day: d, occ: nextOccurrence(d, today) }))
       .filter((x): x is { day: EnvDay; occ: Date } => x.occ !== null)
       .map((x) => ({ day: x.day, daysAway: daysUntil(x.occ, today) }))
-      .filter((x) => x.daysAway >= 0 && x.daysAway <= lookahead)
+      // While searching, look through the whole year rather than just the lookahead window.
+      .filter((x) => x.daysAway >= 0 && (query || x.daysAway <= lookahead))
       .sort((a, b) => a.daysAway - b.daysAway)
-  }, [days, lookahead, today])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [days, lookahead, today, query, categoryFilter])
 
   const allSorted = useMemo(() => {
     return [...days].sort((a, b) => (a.month - b.month) || (a.day - b.day))
   }, [days])
+
+  const filteredAll = useMemo(
+    () => allSorted.filter(matches),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allSorted, query, categoryFilter]
+  )
+
+  const filterBar = (
+    <div className="flex items-center gap-2 mb-3 flex-wrap">
+      <div className="relative flex-1 min-w-[10rem]">
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="Search days…"
+          aria-label="Search important days"
+          className="w-full text-xs p-1.5 pl-2 pr-6 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-300"
+        />
+      </div>
+      <select
+        value={categoryFilter}
+        onChange={(e) => setCategoryFilter(e.target.value)}
+        aria-label="Filter by category"
+        className="text-xs p-1.5 border border-gray-200 rounded-lg bg-white focus:outline-none focus:ring-1 focus:ring-blue-300"
+      >
+        <option value="">All categories</option>
+        {categoryOptions.map((c) => <option key={c} value={c}>{c}</option>)}
+        <option value="__none">No category</option>
+      </select>
+      {isFiltering && (
+        <button
+          onClick={() => { setSearch(''); setCategoryFilter('') }}
+          className="text-xs text-gray-400 hover:text-gray-600"
+        >
+          Clear
+        </button>
+      )}
+    </div>
+  )
 
   const openPopup = (d: EnvDay, e: React.MouseEvent<HTMLElement>) => {
     setPopupDay(d)
@@ -284,7 +345,8 @@ export default function UpcomingEnvDays({ days, isAdmin, currentUserEmail }: Pro
 
       {!editMode ? (
         <div className="px-4 py-3">
-          <label className="flex items-center gap-2 text-xs text-gray-500 mb-3">
+          {filterBar}
+          <label className={`flex items-center gap-2 text-xs text-gray-500 mb-3 ${query ? 'opacity-50' : ''}`}>
             Next:
             <input
               type="number"
@@ -292,14 +354,20 @@ export default function UpcomingEnvDays({ days, isAdmin, currentUserEmail }: Pro
               max={365}
               value={lookahead}
               onChange={(e) => updateLookahead(Number(e.target.value))}
+              disabled={!!query}
               className="w-14 text-xs p-1 border border-gray-200 rounded-lg text-center"
             />
             days
+            {query && <span className="text-gray-400">(searching the whole year)</span>}
           </label>
 
           {upcoming.length === 0 ? (
             <p className="text-xs text-gray-400 py-4 text-center">
-              No environmental days in the next {lookahead} days. Try increasing the lookahead.
+              {query
+                ? `No days match "${search.trim()}".`
+                : isFiltering
+                  ? `No days in this category in the next ${lookahead} days.`
+                  : `No environmental days in the next ${lookahead} days. Try increasing the lookahead.`}
             </p>
           ) : (
             <div className="flex flex-col divide-y divide-gray-50">
@@ -359,11 +427,15 @@ export default function UpcomingEnvDays({ days, isAdmin, currentUserEmail }: Pro
             />
           </div>
 
+          {filterBar}
+
           {allSorted.length === 0 ? (
             <p className="text-xs text-gray-400 py-4 text-center">No environmental days yet.</p>
+          ) : filteredAll.length === 0 ? (
+            <p className="text-xs text-gray-400 py-4 text-center">No days match the search or category.</p>
           ) : (
             <div className="flex flex-col divide-y divide-gray-50">
-              {allSorted.map((d) => {
+              {filteredAll.map((d) => {
                 const style = categoryStyle(d.category)
                 const meta = formatMeta(d)
                 return (
