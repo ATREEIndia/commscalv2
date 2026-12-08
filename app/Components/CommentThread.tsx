@@ -244,10 +244,27 @@ export default function CommentThread({
     }
   }
 
+  // The assignee or the comment's author can reopen a resolved comment.
+  const canUnresolve = (comment: SMComment) =>
+    !!currentUser && (isAssignee || currentUser.uid === comment.authorUid)
+
   const unresolveComment = async (comment: SMComment) => {
     await updateDoc(doc(firestore, 'posts', postId, 'comments', comment.id!), { resolved: false })
     await logHistory('comment_unresolved')
-    if (comment.authorEmail) {
+    const isAuthor = currentUser?.uid === comment.authorUid
+    if (isAuthor) {
+      // Author reopened their own comment: let the assignee know.
+      if (assigneeEmail && assigneeEmail !== currentUser?.email) {
+        await notify({
+          recipients: [assigneeEmail],
+          actor: notifyActor,
+          type: 'comment_unresolved',
+          postId,
+          postTitle,
+          message: `${notifyActor.name} reopened their comment on "${postTitle}"`,
+        })
+      }
+    } else if (comment.authorEmail) {
       await notify({
         recipients: [comment.authorEmail],
         actor: notifyActor,
@@ -511,20 +528,54 @@ export default function CommentThread({
             <summary className="text-[10px] text-gray-400 cursor-pointer select-none">
               {resolved.length} resolved comment{resolved.length !== 1 ? 's' : ''}
             </summary>
-            <div className="mt-2 space-y-2 opacity-60">
+            {/* Full original comment (read-only) so everyone can still see what was said. */}
+            <div className="mt-2 space-y-3">
               {resolved.map((comment) => (
-                <div key={comment.id} className="flex gap-2 items-start">
+                <div key={comment.id} className="flex gap-2.5 items-start bg-gray-50 border border-gray-100 rounded-lg p-2">
                   <Avatar name={comment.authorName} size={5} />
-                  <div className="flex-1 min-w-0 flex items-center gap-2 flex-wrap">
-                    <span className="text-[10px] text-gray-500 line-through">{comment.text}</span>
-                    <span className="text-[9px] text-green-500">✓ resolved</span>
-                    {isAssignee && (
-                      <button
-                        onClick={() => unresolveComment(comment)}
-                        className="text-[9px] text-blue-400 hover:text-blue-600 hover:underline"
-                      >
-                        Unresolve
-                      </button>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-semibold text-gray-600">{comment.authorName}</span>
+                      <span className="text-[9px] text-gray-400">{formatTS(comment.createdAt)}</span>
+                      {comment.editedAt && (
+                        <span className="text-[9px] text-gray-400 italic" title={`Edited ${formatTS(comment.editedAt)}`}>· edited</span>
+                      )}
+                      <span className="text-[9px] text-green-600">✓ resolved</span>
+                      {canUnresolve(comment) && (
+                        <button
+                          onClick={() => unresolveComment(comment)}
+                          className="text-[9px] text-blue-500 hover:text-blue-700 hover:underline"
+                        >
+                          Unresolve
+                        </button>
+                      )}
+                    </div>
+                    <p className="text-xs text-gray-600 mt-0.5 leading-relaxed whitespace-pre-wrap break-words">{comment.text}</p>
+                    {comment.suggestion && (
+                      <div className="mt-1.5">
+                        <DiffView
+                          before={comment.suggestion.before}
+                          after={comment.suggestion.after}
+                          label="Suggested slide text"
+                        />
+                      </div>
+                    )}
+                    {(comment.replies || []).length > 0 && (
+                      <div className="mt-1.5 ml-1 space-y-1.5 border-l-2 border-gray-200 pl-3">
+                        {[...comment.replies].sort((a, b) => {
+                          const aMs = a.createdAt?.toMillis?.() ?? 0
+                          const bMs = b.createdAt?.toMillis?.() ?? 0
+                          return aMs - bMs
+                        }).map((reply, i) => (
+                          <div key={i}>
+                            <div className="flex items-center gap-2 flex-wrap">
+                              <span className="text-[10px] font-semibold text-gray-600">{reply.name}</span>
+                              <span className="text-[9px] text-gray-400">{formatTS(reply.createdAt)}</span>
+                            </div>
+                            <p className="text-[10px] text-gray-600 leading-relaxed whitespace-pre-wrap break-words">{reply.text}</p>
+                          </div>
+                        ))}
+                      </div>
                     )}
                   </div>
                 </div>
