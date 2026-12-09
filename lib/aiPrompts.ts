@@ -1,5 +1,5 @@
 // Prompts for the AI edit button. Edit the text here to change what the AI does.
-export const DESCRIPTION_EDIT_PROMPT = 'proofread this text for a newsletter. Descriptions should preferably be concise (around 30–60 words), informative and suitable for a website newsletter. Use third-person institutional writing wherever appropriate. Avoid first-person expressions such as "I", "we", "our" and "my"'
+export const DESCRIPTION_EDIT_PROMPT = 'proofread this text for a newsletter. Descriptions should preferably be concise (around 30–60 words), informative and suitable for a website newsletter. Use third-person institutional writing wherever appropriate. Avoid first-person expressions such as "I", "we", "our" and "my". Do not write Read More on the description.'
 
 // Added when the item has a link: the newsletter then shows "Read More" and cuts the
 // description at READ_MORE_MAX_CHARS (see NewsletterCard in app/genwtw/page.tsx).
