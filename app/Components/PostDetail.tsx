@@ -1373,8 +1373,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
                     title="Open this post's Drive folder, e.g. for files over 25 MB"
                   >
                     {openingFolder ? 'Opening…' : 'Drive folder ↗'}
-                  </button>
-                  <input
+                  </button>                  <input
                     ref={sourceInputRef}
                     type="file"
                     className="hidden"

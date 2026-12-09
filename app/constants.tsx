@@ -88,6 +88,10 @@ export type itemprobes = {
   wtwSingle?: boolean, // keep this item alone on its own row in the newsletter
   wtwBanner?: boolean, // show only the item's full, uncropped image in its tile (full row only with wtwSingle)
   wtwBannerUrl?: string, // image used for the banner; falls back to img_url when empty
+  // AI edit: both versions of the description, so either can be switched back to.
+  // `description` always holds the version in use.
+  descriptionOriginal?: string,
+  descriptionAi?: string,
 }
 
 export const CATEGORIES0 = [

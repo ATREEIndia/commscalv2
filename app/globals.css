@@ -65,3 +65,21 @@ body {
 .scrollbar-hide::-webkit-scrollbar {
   display: none; /* Chrome, Safari, Opera */
 }
+
+/* AI edit: shimmer over a field while the AI is working */
+.ai-shimmer {
+  background: linear-gradient(100deg,
+    rgba(255, 255, 255, 0) 20%,
+    rgba(167, 139, 250, 0.35) 40%,
+    rgba(96, 165, 250, 0.35) 55%,
+    rgba(255, 255, 255, 0) 75%);
+  background-size: 200% 100%;
+  animation: ai-shimmer 1.4s linear infinite;
+}
+@keyframes ai-shimmer {
+  from { background-position: 150% 0; }
+  to { background-position: -50% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .ai-shimmer { animation: none; background-position: 50% 0; }
+}

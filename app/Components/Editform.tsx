@@ -14,6 +14,7 @@ import TagInput from './TagInput';
 import ImageCropModal from './ImageCropModal';
 import FormattedTextarea from './FormattedTextarea';
 import { renderFormatted } from '../../lib/richText';
+import { Sparkles } from 'lucide-react';
 
 type Props = {
 
@@ -41,8 +42,46 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
     const[updateBtnText, setupdateBTNText]=useState('Update')
 
-    const { isRegUser, role } = UserMyAppContext()
+    const { isRegUser, role, isGuest } = UserMyAppContext()
     const router = useRouter()
+
+    // ── AI edit of the description (registered users only, not guests) ──────────
+    const canAiEdit = isRegUser && !isGuest
+    const [aiBusy, setAiBusy] = useState(false)
+    // Both versions are kept so the user can switch between them freely.
+    const [aiPair, setAiPair] = useState<{ original: string; edited: string } | null>(null)
+    const [aiError, setAiError] = useState('')
+    // Which saved version the box shows now (null once the user types something else).
+    const getAiView = (): 'original' | 'edited' | null =>
+        !aiPair ? null : description === aiPair.edited ? 'edited' : description === aiPair.original ? 'original' : null
+
+    const aiEditDescription = async () => {
+        if (aiBusy || !description.trim()) return
+        setAiError('')
+        // Text unchanged since the last AI edit: just show the AI version again, no API call.
+        if (aiPair && description === aiPair.original) { setDescription(aiPair.edited); return }
+        if (aiPair && description === aiPair.edited) return
+        const before = description
+        setAiBusy(true)
+        try {
+            const idToken = await auth.currentUser?.getIdToken()
+            const res = await fetch('/api/ai-edit', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}) },
+                // The item's link decides whether the newsletter shows "Read More" (and the 280-character limit).
+                body: JSON.stringify({ text: before, url }),
+            })
+            const data = await res.json().catch(() => ({} as Record<string, unknown>))
+            if (!res.ok || typeof data.text !== 'string') throw new Error((data.error as string) || 'AI edit failed.')
+            if (data.text === before) { setAiError('No changes suggested.'); return }
+            setAiPair({ original: before, edited: data.text })
+            setDescription(data.text)
+        } catch (err) {
+            setAiError(err instanceof Error ? err.message : 'AI edit failed.')
+        } finally {
+            setAiBusy(false)
+        }
+    }
 
     const [username, setUsername] = useState<string | null>("null");
     useEffect(() => {
@@ -223,6 +262,12 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             sm_status: sm_status,
             tags: tags,
         };
+
+        // Keep both AI-edit versions while the saved description is one of them; once it's
+        // been retyped into something else, the stored pair is dropped (null removes it).
+        const keepAiPair = !!aiPair && (description === aiPair.original || description === aiPair.edited);
+        updatePayload.descriptionOriginal = keepAiPair ? aiPair!.original : null;
+        updatePayload.descriptionAi = keepAiPair ? aiPair!.edited : null;
 
         // Only banner items carry a banner image; other items are left untouched.
         if (selectedEntry?.wtwBanner) {
@@ -750,6 +795,11 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             setImgUrl(selectedEntry.img_url ? selectedEntry.img_url : "");
             setBannerUrl(selectedEntry.wtwBannerUrl ? selectedEntry.wtwBannerUrl : "");
             setDescription(selectedEntry.description ? selectedEntry.description : "");
+            // Restore saved AI-edit versions so the user can keep switching between them.
+            setAiPair(selectedEntry.descriptionOriginal != null && selectedEntry.descriptionAi != null
+                ? { original: selectedEntry.descriptionOriginal, edited: selectedEntry.descriptionAi }
+                : null);
+            setAiError('');
             setCategory(selectedEntry.category ? selectedEntry.category : "");
             setPlatform(selectedEntry.platform ? selectedEntry.platform : "");
             setRemarks(selectedEntry.remarks ? selectedEntry.remarks : "");
@@ -1099,11 +1149,55 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
 
                 <div className='w-full flex flex-col py-1 mt-4'>
-                    <label className='text-sm font-medium text-gray-600 px-2'>Description</label>
+                    <div className='flex items-center justify-start gap-5 px-2 '>
+                        <label className='text-sm font-medium text-gray-600'>Description</label>
+                        {canAiEdit && (
+                            <button
+                                type='button'
+                                onClick={aiEditDescription}
+                                disabled={aiBusy || !description.trim()}
+                                title='AI edit: proofread for the newsletter'
+                                aria-label='AI edit description'
+                                className='flex items-center gap-1 text-xs text-violet-600 hover:text-violet-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'
+                            >
+                                <Sparkles size={14} className={aiBusy ? 'animate-pulse' : ''} />
+                                {aiBusy ? 'Editing…' : 'Edit with AI'}
+                            </button>
+                        )}
+                    </div>
                      <p className='text-xs text-blue-700 px-2'>
                         Provide a brief description of the publication or event. Please write any instructions for the Communications team in the Remarks field only.
                     </p>
-                    <FormattedTextarea disabled={!isRegUser && selectedEntry?.addedBy != userEmail} className={`w-full p-2 border-2 rounded-xl shadow text-sm ${dec_error ? 'border-red-500' : "border-gray-100"}`} onChange={setDescription} value={description} />
+                    <div className='relative' aria-busy={aiBusy}>
+                        <FormattedTextarea disabled={aiBusy || (!isRegUser && selectedEntry?.addedBy != userEmail)} className={`w-full p-2 border-2 rounded-xl shadow text-sm ${dec_error ? 'border-red-500' : "border-gray-100"}`} onChange={setDescription} value={description} />
+                        {aiBusy && <div className='ai-shimmer pointer-events-none absolute inset-x-0 bottom-0 top-0 rounded-xl' aria-hidden='true' />}
+                    </div>
+                    {aiPair && getAiView() && !aiBusy && (
+                        <div className='mt-1 mx-2 flex items-center justify-between gap-2 flex-wrap text-xs bg-violet-50 border border-violet-200 text-violet-800 rounded-lg px-2 py-1'>
+                            <span>
+                                {getAiView() === 'edited' ? 'Showing the AI-edited version. Review it before saving.' : 'Showing your original. The AI version is kept.'}
+                            </span>
+                            <div className='flex rounded-md border border-violet-200 overflow-hidden' role='group' aria-label='Description version'>
+                                <button
+                                    type='button'
+                                    onClick={() => setDescription(aiPair.original)}
+                                    aria-pressed={getAiView() === 'original'}
+                                    className={`px-2 py-0.5 ${getAiView() === 'original' ? 'bg-violet-600 text-white' : 'bg-white text-violet-700 hover:bg-violet-100'}`}
+                                >
+                                    Original
+                                </button>
+                                <button
+                                    type='button'
+                                    onClick={() => setDescription(aiPair.edited)}
+                                    aria-pressed={getAiView() === 'edited'}
+                                    className={`px-2 py-0.5 border-l border-violet-200 ${getAiView() === 'edited' ? 'bg-violet-600 text-white' : 'bg-white text-violet-700 hover:bg-violet-100'}`}
+                                >
+                                    AI edited
+                                </button>
+                            </div>
+                        </div>
+                    )}
+                    {aiError && <p className='mt-1 px-2 text-xs text-red-600'>{aiError}</p>}
                 </div>
 
 
