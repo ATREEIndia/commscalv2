@@ -274,6 +274,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
   const [showInstaPrompt, setShowInstaPrompt] = useState(false)
   const [copyFallback, setCopyFallback] = useState(false)
   const [preparingMedia, setPreparingMedia] = useState(false)
+  const [askDownload, setAskDownload] = useState(false)
   const [postingDone, setPostingDone] = useState<{ failed: string[]; tabBlocked: boolean } | null>(null)
   // Log/notification writes still running after a status change; awaited before leaving the page.
   const pendingAfterStatus = useRef<Promise<unknown>>(Promise.resolve())
@@ -829,9 +830,9 @@ export default function PostDetail({ postId, user, onClose }: Props) {
     await after
   }
 
-  // Closing the InstaLinks prompt (added or skipped): copy the body copy, download
-  // the post's media, then open Hootsuite. The copy runs first, while the click
-  // still allows it.
+  // Closing the InstaLinks prompt (added or skipped): copy the body copy, ask
+  // whether to download the post's media, then open Hootsuite. The copy runs
+  // first, while the click still allows it.
   const finishPosting = async () => {
     setShowInstaPrompt(false)
     try {
@@ -843,20 +844,28 @@ export default function PostDetail({ postId, user, onClose }: Props) {
     }
     setCopyFallback(false)
 
+    if ((post.images || []).some((u) => u.trim())) setAskDownload(true)
+    else await continuePosting(false)
+  }
+
+  // Called from the download dialog (or directly when there is no media).
+  const continuePosting = async (download: boolean) => {
+    setAskDownload(false)
+
     // Download the post's media (zip, plus a combined PDF when there are several images).
-    setPreparingMedia(true)
     let failed: string[] = []
-    try {
-      const urls = (post.images || []).filter((u) => u.trim())
-      if (urls.length) {
+    if (download) {
+      setPreparingMedia(true)
+      try {
+        const urls = (post.images || []).filter((u) => u.trim())
         const idToken = (await auth.currentUser?.getIdToken()) ?? ''
         failed = await downloadPostMedia(post.title, urls, idToken)
+      } catch (error) {
+        console.error('Preparing media failed:', error)
+        failed = post.images || []
+      } finally {
+        setPreparingMedia(false)
       }
-    } catch (error) {
-      console.error('Preparing media failed:', error)
-      failed = post.images || []
-    } finally {
-      setPreparingMedia(false)
     }
 
     await pendingAfterStatus.current.catch(() => {})
@@ -1787,7 +1796,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
           suggestedTitle={post.title}
           suggestedTitleLabel='Use post title'
           heading='Add to InstaLinks?'
-          message='The post is marked as posted. Add it to InstaLinks, or skip. Afterwards the body copy is copied, the media is downloaded and Hootsuite opens.'
+          message='The post is marked as posted. Add it to InstaLinks, or skip. Afterwards the body copy is copied, you can download the media, and Hootsuite opens.'
           cancelLabel='Skip'
           onClose={finishPosting}
           onSuccess={finishPosting}
@@ -1798,13 +1807,40 @@ export default function PostDetail({ postId, user, onClose }: Props) {
       {copyFallback && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4">
           <div className="bg-white rounded-2xl shadow-2xl p-6 max-w-sm w-full flex flex-col gap-4">
-            <p className="text-sm text-gray-600">Click below to copy the body copy, download the media and open Hootsuite.</p>
+            <p className="text-sm text-gray-600">Click below to copy the body copy and continue.</p>
             <button
               onClick={finishPosting}
               className="px-4 py-2 bg-blue-600 text-white rounded-xl text-sm font-medium hover:bg-blue-700"
             >
               Copy body copy &amp; continue
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Ask before downloading the post's media */}
+      {askDownload && (
+        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/40 p-4" role="dialog" aria-modal="true" aria-labelledby="ask-download-title">
+          <div className="bg-white rounded-2xl shadow-2xl p-6 max-w-sm w-full flex flex-col gap-3">
+            <p id="ask-download-title" className="text-sm font-semibold text-gray-800">Download the media?</p>
+            <p className="text-xs text-gray-500">
+              The body copy is copied. Download this post&apos;s {(post.images || []).filter((u) => u.trim()).length > 1 ? 'files' : 'file'} before opening Hootsuite?
+            </p>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 mt-1">
+              <button
+                onClick={() => continuePosting(false)}
+                className="px-4 py-2 text-sm text-gray-600 border border-gray-200 rounded-xl hover:bg-gray-50"
+              >
+                Skip
+              </button>
+              <button
+                autoFocus
+                onClick={() => continuePosting(true)}
+                className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-xl hover:bg-blue-700"
+              >
+                Download
+              </button>
+            </div>
           </div>
         </div>
       )}
