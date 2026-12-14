@@ -1179,7 +1179,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                                 type='button'
                                 onClick={openAiAsk}
                                 disabled={aiBusy || aiAskMax !== null || !description.trim()}
-                                title='Simplifed Rewriting and Editing Operator'
+                                title='Simplified Rewriting and Editing Operator'
                                 aria-label='AI edit description'
                                 className='flex items-center gap-1 text-xs text-violet-600 hover:text-violet-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'
                             >
