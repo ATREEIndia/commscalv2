@@ -92,6 +92,7 @@ export type itemprobes = {
   // `description` always holds the version in use.
   descriptionOriginal?: string,
   descriptionAi?: string,
+  descriptionAiMax?: number,
 }
 
 export const CATEGORIES0 = [

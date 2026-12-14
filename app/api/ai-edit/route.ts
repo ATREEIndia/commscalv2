@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { adminDb, getAdminAuth } from '../../../lib/firebaseAdmin'
-import { AI_EDIT_RULES, DESCRIPTION_EDIT_PROMPT, READ_MORE_RULE } from '../../../lib/aiPrompts'
+import { AI_EDIT_RULES, DESCRIPTION_EDIT_PROMPT, READ_MORE_RULE, maxCharsRule } from '../../../lib/aiPrompts'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -30,6 +30,9 @@ export async function POST(req: NextRequest) {
   const text = typeof body?.text === 'string' ? body.text : ''
   // Same test the newsletter uses to show "Read More" (an http(s) link on the item).
   const hasReadMore = typeof body?.url === 'string' && body.url.trim().startsWith('http')
+  // Target length chosen by the user; it replaces the default Read More limit.
+  const maxChars = Number.isInteger(body?.maxChars) && body.maxChars >= 20 && body.maxChars <= MAX_CHARS ? body.maxChars as number : null
+  const lengthRule = maxChars ? maxCharsRule(maxChars) : hasReadMore ? READ_MORE_RULE : ''
   if (!text.trim()) return NextResponse.json({ error: 'There is no text to edit.' }, { status: 400 })
   if (text.length > MAX_CHARS) return NextResponse.json({ error: `The text is too long for AI edit (max ${MAX_CHARS} characters).` }, { status: 400 })
 
@@ -40,7 +43,7 @@ export async function POST(req: NextRequest) {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
         body: JSON.stringify({
-          systemInstruction: { parts: [{ text: [`${DESCRIPTION_EDIT_PROMPT}.`, hasReadMore ? READ_MORE_RULE : '', AI_EDIT_RULES].filter(Boolean).join(' ') }] },
+          systemInstruction: { parts: [{ text: [`${DESCRIPTION_EDIT_PROMPT}.`, lengthRule, AI_EDIT_RULES].filter(Boolean).join(' ') }] },
           contents: [{ role: 'user', parts: [{ text }] }],
           generationConfig: { temperature: 0.2 },
         }),

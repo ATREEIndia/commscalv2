@@ -13,14 +13,15 @@ import { UserMyAppContext } from '../Context/MyAppContext';
 import TagInput from './TagInput';
 import ImageCropModal from './ImageCropModal';
 import FormattedTextarea from './FormattedTextarea';
-import { renderFormatted } from '../../lib/richText';
+import { renderFormatted, stripFormatting } from '../../lib/richText';
+import { READ_MORE_MAX_CHARS } from '../../lib/aiPrompts';
 import { Sparkles } from 'lucide-react';
 
 type Props = {
 
     user?: string,
     userEmail?: string,
-    showSkipWTW?:boolean,
+    showSkipWTW?: boolean,
 
     changeformvisibility: () => void | null,
     selectedEntry?: itemprobes | null
@@ -36,11 +37,11 @@ function formatTimestamp(ms: number): string {
     });
 }
 
-const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSkipWTW=false, userEmail = "", items = [] }: Props) => {
+const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSkipWTW = false, userEmail = "", items = [] }: Props) => {
     const { users, loading } = useUsers();
     const userlist = users.map(user => user.email);
 
-    const[updateBtnText, setupdateBTNText]=useState('Update')
+    const [updateBtnText, setupdateBTNText] = useState('Update')
 
     const { isRegUser, role, isGuest } = UserMyAppContext()
     const router = useRouter()
@@ -49,32 +50,51 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
     const canAiEdit = isRegUser && !isGuest
     const [aiBusy, setAiBusy] = useState(false)
     // Both versions are kept so the user can switch between them freely.
-    const [aiPair, setAiPair] = useState<{ original: string; edited: string } | null>(null)
+    // maxChars: the target length the AI version was made for.
+    const [aiPair, setAiPair] = useState<{ original: string; edited: string; maxChars?: number } | null>(null)
     const [aiError, setAiError] = useState('')
+    // "Edit with AI" first asks for the target maximum length (string while typing).
+    const [aiAskMax, setAiAskMax] = useState<string | null>(null)
+    // Closing the form (Cancel, backdrop, after save/delete) also hides the target-length row.
+    const closeForm = () => { setAiAskMax(null); changeformvisibility() }
     // Which saved version the box shows now (null once the user types something else).
     const getAiView = (): 'original' | 'edited' | null =>
         !aiPair ? null : description === aiPair.edited ? 'edited' : description === aiPair.original ? 'original' : null
+    // Visible characters (bold/italic markers aren't counted).
+    const charCount = (text: string) => stripFormatting(text).length
+    const hasReadMore = () => typeof url === 'string' && url.trim().startsWith('http')
 
-    const aiEditDescription = async () => {
+    const openAiAsk = () => {
         if (aiBusy || !description.trim()) return
         setAiError('')
-        // Text unchanged since the last AI edit: just show the AI version again, no API call.
-        if (aiPair && description === aiPair.original) { setDescription(aiPair.edited); return }
-        if (aiPair && description === aiPair.edited) return
-        const before = description
+        // Suggest the last target, else the newsletter's Read More cut, else the current length.
+        const suggested = getAiView() && aiPair?.maxChars
+            ? aiPair.maxChars
+            : hasReadMore() ? READ_MORE_MAX_CHARS : charCount(description)
+        setAiAskMax(String(suggested))
+    }
+
+    const aiEditDescription = async (maxChars: number) => {
+        setAiAskMax(null)
+        if (aiBusy || !description.trim()) return
+        setAiError('')
+        // While a saved version is shown, edit the original again (so a new target
+        // length starts from the user's own text, not the AI's).
+        const before = aiPair && getAiView() ? aiPair.original : description
+        // Same text and same target as last time: show the saved AI version, no API call.
+        if (aiPair && before === aiPair.original && aiPair.maxChars === maxChars) { setDescription(aiPair.edited); return }
         setAiBusy(true)
         try {
             const idToken = await auth.currentUser?.getIdToken()
             const res = await fetch('/api/ai-edit', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}) },
-                // The item's link decides whether the newsletter shows "Read More" (and the 280-character limit).
-                body: JSON.stringify({ text: before, url }),
+                body: JSON.stringify({ text: before, url, maxChars }),
             })
             const data = await res.json().catch(() => ({} as Record<string, unknown>))
             if (!res.ok || typeof data.text !== 'string') throw new Error((data.error as string) || 'AI edit failed.')
-            if (data.text === before) { setAiError('No changes suggested.'); return }
-            setAiPair({ original: before, edited: data.text })
+            if (data.text === before) { setDescription(before); setAiError('No changes suggested.'); return }
+            setAiPair({ original: before, edited: data.text, maxChars })
             setDescription(data.text)
         } catch (err) {
             setAiError(err instanceof Error ? err.message : 'AI edit failed.')
@@ -131,8 +151,8 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
     const [mention_error, setmention_error] = useState<boolean>(false);
     const [isshowcopy, setIsshowcopy] = useState<boolean>(false);
 
-     const [mandatory_platform, setMandatory_platform] = useState<boolean>(false);
-      const [platform_error, setPlatform_error] = useState<boolean>(false);
+    const [mandatory_platform, setMandatory_platform] = useState<boolean>(false);
+    const [platform_error, setPlatform_error] = useState<boolean>(false);
 
     const [click, setClick] = useState<boolean>(false);
 
@@ -268,6 +288,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
         const keepAiPair = !!aiPair && (description === aiPair.original || description === aiPair.edited);
         updatePayload.descriptionOriginal = keepAiPair ? aiPair!.original : null;
         updatePayload.descriptionAi = keepAiPair ? aiPair!.edited : null;
+        updatePayload.descriptionAiMax = keepAiPair && aiPair!.maxChars ? aiPair!.maxChars : null;
 
         // Only banner items carry a banner image; other items are left untouched.
         if (selectedEntry?.wtwBanner) {
@@ -304,7 +325,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             await update(ref(db, '/items/' + selectedEntry.id), { wtw_status: false })
             SetWTWStatus(false)
             showToast ? showToast("Item skipped from WTW") : ""
-            changeformvisibility()
+            closeForm()
         } catch (error) {
             console.error('Skipping WTW failed:', error)
             alert('Could not skip the item. Please try again.')
@@ -354,7 +375,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             setmention_error(false)
         }
 
-         if (mandatory_platform && platform=="") {
+        if (mandatory_platform && platform == "") {
             setPlatform_error(true)
         } else {
             setPlatform_error(false)
@@ -363,7 +384,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
 
 
-        if (date == "" || title == "" || category == "" || (assign_to.length > 0 && Smdeadline == "") || url == "" || description == "" || imgUrl.length < 2 || mentions.length < 1 || (mandatory_platform && platform=="")) {
+        if (date == "" || title == "" || category == "" || (assign_to.length > 0 && Smdeadline == "") || url == "" || description == "" || imgUrl.length < 2 || mentions.length < 1 || (mandatory_platform && platform == "")) {
             alert("Please fill all the required fields");
             return;
         }
@@ -429,7 +450,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
         update_Sheet(date, title, customsm_status);
 
         // When SM Cal may be offered, the form stays open until offerSmCalPost decides.
-        if (!mayOfferSmCal) changeformvisibility();
+        if (!mayOfferSmCal) closeForm();
         setClick(!click);
 
     }
@@ -458,12 +479,12 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
         } catch (error) {
             console.error('Checking for an SM Cal post failed:', error)
         }
-        changeformvisibility()
+        closeForm()
     }
 
     const answerSmCalPrompt = (addNow: boolean) => {
         setSmCalPrompt(false)
-        changeformvisibility()
+        closeForm()
         if (addNow && selectedEntry?.id) router.push(`/smcal?newPostFor=${encodeURIComponent(selectedEntry.id)}`)
     }
 
@@ -637,7 +658,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                 //alert("Resp:" + response);
             })
             .catch(error => {
-               // alert("Error:" + error);
+                // alert("Error:" + error);
             });
         //     const res = await fetch(sheetupdateurl, {
         //         method: "POST",
@@ -655,6 +676,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
     }
 
     const clearform = () => {
+        setAiAskMax(null);
         setDate("");
         setTitle("");
         setSmDoc("");
@@ -726,7 +748,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             // Existing cleanup
             delete_from_sheet(selectedEntry.title);
             clearform();
-            changeformvisibility();
+            closeForm();
             //log entry can be added here
         } catch (error) {
             console.error('Error deleting data:', error);
@@ -747,7 +769,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                 // alert('Data deleted successfully!');
                 delete_from_sheet(selectedEntry.title);
                 clearform();
-                changeformvisibility();
+                closeForm();
                 //log entry can be added here
             })
             .catch((error) => {
@@ -797,9 +819,10 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             setDescription(selectedEntry.description ? selectedEntry.description : "");
             // Restore saved AI-edit versions so the user can keep switching between them.
             setAiPair(selectedEntry.descriptionOriginal != null && selectedEntry.descriptionAi != null
-                ? { original: selectedEntry.descriptionOriginal, edited: selectedEntry.descriptionAi }
+                ? { original: selectedEntry.descriptionOriginal, edited: selectedEntry.descriptionAi, maxChars: selectedEntry.descriptionAiMax ?? undefined }
                 : null);
             setAiError('');
+            setAiAskMax(null);
             setCategory(selectedEntry.category ? selectedEntry.category : "");
             setPlatform(selectedEntry.platform ? selectedEntry.platform : "");
             setRemarks(selectedEntry.remarks ? selectedEntry.remarks : "");
@@ -900,7 +923,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
     };
 
 
-       useEffect(() => {
+    useEffect(() => {
         const catlist = [
             "Authored Journal Articles",
             "Authored Popular Article",
@@ -912,7 +935,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             "Policy Brief",
             "Report",
         ];
-    
+
         setMandatory_platform(catlist.includes(category));
     }, [category]);
 
@@ -920,7 +943,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
     return (
         <div className='w-full h-screen relative flex justify-center  ' >
-            <div className='absolute top-0 left-0 bg-black opacity-15 w-full h-full' onClick={changeformvisibility}></div>
+            <div className='absolute top-0 left-0 bg-black opacity-15 w-full h-full' onClick={closeForm}></div>
 
             <div className='absolute w-[90%] max-h-[80%] p-4 flex flex-col z-30 bg-white rounded-lg shadow-lg m-4 overflow-y-scroll ' >
                 <h1 className='w-full text-xl font-semibold text-gray-700'>Edit Item </h1>
@@ -1154,24 +1177,74 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                         {canAiEdit && (
                             <button
                                 type='button'
-                                onClick={aiEditDescription}
-                                disabled={aiBusy || !description.trim()}
+                                onClick={openAiAsk}
+                                disabled={aiBusy || aiAskMax !== null || !description.trim()}
                                 title='AI edit: proofread for the newsletter'
                                 aria-label='AI edit description'
                                 className='flex items-center gap-1 text-xs text-violet-600 hover:text-violet-800 disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed'
                             >
                                 <Sparkles size={14} className={aiBusy ? 'animate-pulse' : ''} />
-                                {aiBusy ? 'Editing…' : 'Edit with AI'}
+                                {aiBusy ? 'Editing…' : 'Edit with SREO'}
                             </button>
                         )}
+                        
                     </div>
-                     <p className='text-xs text-blue-700 px-2'>
+                    <div>
+                        {aiAskMax !== null && (() => {
+                            const n = Number(aiAskMax)
+                            const valid = Number.isInteger(n) && n >= 20 && n <= 10000
+                            return (
+                                <form
+                                    onSubmit={(e) => { e.preventDefault(); if (valid) aiEditDescription(n) }}
+                                    className='mt-1 mx-2 flex items-center gap-2 flex-wrap text-xs bg-violet-50 border border-violet-200 text-violet-800 rounded-lg px-2 py-2'
+                                >
+                                    <label htmlFor='ai-max-chars'>Target maximum characters:</label>
+                                    <input
+                                        id='ai-max-chars'
+                                        type='number'
+                                        min={20}
+                                        max={10000}
+                                        autoFocus
+                                        value={aiAskMax}
+                                        onChange={(e) => setAiAskMax(e.target.value)}
+                                        onKeyDown={(e) => { if (e.key === 'Escape') setAiAskMax(null) }}
+                                        className='w-24 px-2 py-1 border border-violet-200 rounded-md bg-white text-gray-800'
+                                    />
+                                    <span className='text-violet-600'>now {charCount(aiPair && getAiView() ? aiPair.original : description)}{hasReadMore() ? `, Read More cuts at ${READ_MORE_MAX_CHARS}` : ''}</span>
+                                    <div className='ml-auto flex gap-2'>
+                                        <button type='button' onClick={() => setAiAskMax(null)} className='px-2 py-1 rounded-md border border-violet-200 bg-white hover:bg-violet-100'>
+                                            Cancel
+                                        </button>
+                                        <button type='submit' disabled={!valid} className='flex items-center gap-1 px-2 py-1 rounded-md bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-40 disabled:cursor-not-allowed'>
+                                            <Sparkles size={12} /> Edit
+                                        </button>
+                                    </div>
+                                </form>
+                            )
+                        })()}
+                    </div>
+                    <p className='text-xs text-blue-700 px-2'>
                         Provide a brief description of the publication or event. Please write any instructions for the Communications team in the Remarks field only.
                     </p>
                     <div className='relative' aria-busy={aiBusy}>
                         <FormattedTextarea disabled={aiBusy || (!isRegUser && selectedEntry?.addedBy != userEmail)} className={`w-full p-2 border-2 rounded-xl shadow text-sm ${dec_error ? 'border-red-500' : "border-gray-100"}`} onChange={setDescription} value={description} />
                         {aiBusy && <div className='ai-shimmer pointer-events-none absolute inset-x-0 bottom-0 top-0 rounded-xl' aria-hidden='true' />}
                     </div>
+                    {(() => {
+                        const count = charCount(description)
+                        const over = hasReadMore() && count > READ_MORE_MAX_CHARS
+                        return (
+                            <p className={`mt-1 px-2 text-xs text-right ${over ? 'text-blue-700' : 'text-gray-500'}`} aria-live='polite'>
+                                {count} character{count === 1 ? '' : 's'}
+
+                            </p>
+                            // <p className={`mt-1 px-2 text-xs text-right ${over ? 'text-amber-700' : 'text-gray-500'}`} aria-live='polite'>
+                            //     {count} character{count === 1 ? '' : 's'}
+                            //     {over && ` · the newsletter shows the first ${READ_MORE_MAX_CHARS}, then "Read More"`}
+                            // </p>
+                        )
+                    })()}
+
                     {aiPair && getAiView() && !aiBusy && (
                         <div className='mt-1 mx-2 flex items-center justify-between gap-2 flex-wrap text-xs bg-violet-50 border border-violet-200 text-violet-800 rounded-lg px-2 py-1'>
                             <span>
@@ -1224,7 +1297,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
                         <label className='text-sm font-medium text-gray-600 px-2'>Platform</label>
 
-                        <input disabled={!isRegUser && selectedEntry?.addedBy != userEmail}  className={`p-2 border-2  rounded-xl shadow text-sm ${platform_error ? "border-red-200" : "border-gray-100"} `} type='text' list='platform' onChange={(e) => { setPlatform(e.target.value) }} value={platform}>
+                        <input disabled={!isRegUser && selectedEntry?.addedBy != userEmail} className={`p-2 border-2  rounded-xl shadow text-sm ${platform_error ? "border-red-200" : "border-gray-100"} `} type='text' list='platform' onChange={(e) => { setPlatform(e.target.value) }} value={platform}>
                         </input>
                         <datalist id='platform'>
                             {platformlist.map((item, index) => (
@@ -1315,7 +1388,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
 
                 <div className={`w-full flex flex-col justify-center gap-4 py-1 mt-4  sm:flex-row ${isRegUser || selectedEntry?.addedBy === userEmail ? "flex" : "hidden"}`}>
-                    <div className='px-4 py-2 border-2 border-orange-300 shadow hover:bg-orange-500 hover:text-white rounded-2xl cursor-pointer text-center' onClick={() => { changeformvisibility(); }}>Cancel</div>
+                    <div className='px-4 py-2 border-2 border-orange-300 shadow hover:bg-orange-500 hover:text-white rounded-2xl cursor-pointer text-center' onClick={() => { closeForm(); }}>Cancel</div>
 
                     <div className='px-4 py-2 border-2 border-red-300 shadow hover:bg-red-500 hover:text-white rounded-2xl cursor-pointer text-center' onClick={() => { setIscnfwindowopen(true) }}>Delete</div>
 
