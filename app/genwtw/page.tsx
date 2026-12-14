@@ -41,6 +41,7 @@ const BYLINE_CATEGORIES = ['Authored by ATREE', 'Featured Popular Article', 'Boo
 const MERGED_SECTIONS: Record<string, string> = {
     'Authored Journal Articles': 'Authored by ATREE',
     'Authored Popular Article': 'Authored by ATREE',
+    'Book chapters': 'Authored by ATREE',
     'Talk@ATREE': 'Announcement',
     'Video': 'Announcement',
     'Awards and Recognitions': 'Announcement',
