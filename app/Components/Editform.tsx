@@ -1265,7 +1265,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                                     aria-pressed={getAiView() === 'edited'}
                                     className={`px-2 py-0.5 border-l border-violet-200 ${getAiView() === 'edited' ? 'bg-violet-600 text-white' : 'bg-white text-violet-700 hover:bg-violet-100'}`}
                                 >
-                                    AI edited
+                                    SREO edited
                                 </button>
                             </div>
                         </div>
