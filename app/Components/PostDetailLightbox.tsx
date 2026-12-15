@@ -134,7 +134,6 @@ export default function PostDetailLightbox({
   return (
     <div
       className="fixed inset-0 z-[70] bg-black/85 backdrop-blur-sm flex flex-col sm:flex-row"
-      onClick={onClose}
     >
       {/* ── Media area ── */}
       <div className="relative flex-1 min-h-0 min-w-0">
