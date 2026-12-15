@@ -17,6 +17,7 @@ import { IST } from '../../lib/dayjs'
 import { notify } from '../../lib/notifications'
 import SlideTextPanel from './SlideTextPanel'
 import DiffView from './DiffView'
+import { FormatTextarea, FormattedText } from './FormatTextarea'
 
 interface CurrentUser {
   uid: string
@@ -337,12 +338,12 @@ export default function CommentThread({
               {/* Text or inline edit */}
               {editingCommentId === comment.id ? (
                 <div className="mt-1">
-                  <textarea
-                    className="w-full text-xs border border-blue-300 rounded-lg px-2 py-1.5
-                      focus:outline-none focus:ring-1 focus:ring-blue-300 resize-none"
+                  <FormatTextarea
+                    className="text-xs px-2 py-1.5"
                     rows={3}
                     value={editDraft}
-                    onChange={(e) => setEditDraft(e.target.value)}
+                    onChange={setEditDraft}
+                    onSubmit={() => saveEditComment(comment)}
                     onKeyDown={(e) => {
                       if (e.key === 'Escape') setEditingCommentId(null)
                     }}
@@ -366,7 +367,7 @@ export default function CommentThread({
                 </div>
               ) : (
                 <>
-                  <p className="text-xs text-gray-700 mt-0.5 leading-relaxed">{comment.text}</p>
+                  <p className="text-xs text-gray-700 mt-0.5 leading-relaxed whitespace-pre-wrap break-words"><FormattedText text={comment.text} /></p>
                   {comment.suggestion && (
                     <div className="mt-1.5">
                       <DiffView
@@ -449,13 +450,12 @@ export default function CommentThread({
                       {/* Reply text or inline edit */}
                       {editingReply !== null && editingReply.commentId === comment.id && editingReply.idx === i ? (
                         <div className="mt-1">
-                          <textarea
-                            className="w-full text-[10px] border border-blue-300 rounded-lg
-                              px-2 py-1.5 focus:outline-none focus:ring-1 focus:ring-blue-300
-                              resize-none"
+                          <FormatTextarea
+                            className="text-[10px] px-2 py-1.5"
                             rows={2}
                             value={replyEditDraft}
-                            onChange={(e) => setReplyEditDraft(e.target.value)}
+                            onChange={setReplyEditDraft}
+                            onSubmit={() => saveEditReply(comment, i)}
                             onKeyDown={(e) => {
                               if (e.key === 'Escape') setEditingReply(null)
                             }}
@@ -479,7 +479,7 @@ export default function CommentThread({
                         </div>
                       ) : (
                         <>
-                          <p className="text-[10px] text-gray-600 leading-relaxed">{reply.text}</p>
+                          <p className="text-[10px] text-gray-600 leading-relaxed whitespace-pre-wrap break-words"><FormattedText text={reply.text} /></p>
                           {currentUser?.uid === reply.uid && (
                             <button
                               onClick={() => startEditReply(comment.id!, i, reply.text)}
@@ -497,16 +497,15 @@ export default function CommentThread({
 
               {/* Reply input */}
               {openReply === comment.id && (
-                <div className="mt-2 flex gap-2">
-                  <input
-                    className="flex-1 text-xs border border-gray-200 rounded-lg px-2 py-1.5
-                      focus:outline-none focus:ring-1 focus:ring-blue-300"
+                <div className="mt-2 flex gap-2 items-end">
+                  <FormatTextarea
+                    className="text-xs px-2 py-1.5"
                     placeholder="Add a reply…"
                     value={replyDrafts[comment.id!] || ''}
-                    onChange={(e) =>
-                      setReplyDrafts((prev) => ({ ...prev, [comment.id!]: e.target.value }))
+                    onChange={(v) =>
+                      setReplyDrafts((prev) => ({ ...prev, [comment.id!]: v }))
                     }
-                    onKeyDown={(e) => { if (e.key === 'Enter') addReply(comment) }}
+                    onSubmit={() => addReply(comment)}
                     autoFocus
                   />
                   <button
@@ -550,7 +549,7 @@ export default function CommentThread({
                         </button>
                       )}
                     </div>
-                    <p className="text-xs text-gray-600 mt-0.5 leading-relaxed whitespace-pre-wrap break-words">{comment.text}</p>
+                    <p className="text-xs text-gray-600 mt-0.5 leading-relaxed whitespace-pre-wrap break-words"><FormattedText text={comment.text} /></p>
                     {comment.suggestion && (
                       <div className="mt-1.5">
                         <DiffView
@@ -572,7 +571,7 @@ export default function CommentThread({
                               <span className="text-[10px] font-semibold text-gray-600">{reply.name}</span>
                               <span className="text-[9px] text-gray-400">{formatTS(reply.createdAt)}</span>
                             </div>
-                            <p className="text-[10px] text-gray-600 leading-relaxed whitespace-pre-wrap break-words">{reply.text}</p>
+                            <p className="text-[10px] text-gray-600 leading-relaxed whitespace-pre-wrap break-words"><FormattedText text={reply.text} /></p>
                           </div>
                         ))}
                       </div>
@@ -588,19 +587,13 @@ export default function CommentThread({
       {/* New comment input */}
       {currentUser && (
         <div className="border-t border-gray-100 px-4 py-3 flex-shrink-0">
-          <div className="flex gap-2">
-            <input
-              className="flex-1 text-xs border border-gray-200 rounded-lg px-3 py-2
-                focus:outline-none focus:ring-1 focus:ring-blue-300"
+          <div className="flex gap-2 items-end">
+            <FormatTextarea
+              className="text-xs px-3 py-2"
               placeholder="Add a comment…"
               value={newText}
-              onChange={(e) => setNewText(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey) {
-                  e.preventDefault()
-                  addComment()
-                }
-              }}
+              onChange={setNewText}
+              onSubmit={addComment}
             />
             <button
               onClick={addComment}

@@ -86,6 +86,13 @@ export default function PostDetailLightbox({
   // ── Keyboard nav ──────────────────────────────────────────────────────────────
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      // While typing in a comment/reply box, arrow keys move the caret and
+      // Escape just leaves the field — don't navigate slides or close.
+      const el = e.target as HTMLElement | null
+      if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable)) {
+        if (e.key === 'Escape') el.blur()
+        return
+      }
       if (e.key === 'ArrowLeft') goPrev()
       else if (e.key === 'ArrowRight') goNext()
       else if (e.key === 'Escape') onClose()
