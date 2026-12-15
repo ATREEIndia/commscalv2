@@ -5,7 +5,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
-  Canvas, Circle, Control, FabricImage, FabricObject, Line, Rect, StaticCanvas, Textbox, controlsUtils,
+  ActiveSelection, Canvas, Circle, Control, Ellipse, FabricImage, FabricObject, Line, Rect, StaticCanvas, Textbox,
+  controlsUtils, util,
 } from 'fabric'
 import type { TPointerEvent, Transform, TransformActionHandler } from 'fabric'
 import {
@@ -15,7 +16,9 @@ import {
 import {
   AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowUp, Bold, ChevronLeft, Circle as CircleIcon,
   Copy, Image as ImageIcon, Italic, MessageSquare, Minus, Plus, Redo2, Square, Trash2, Type,
-  Underline, Undo2, ChevronsUp, ChevronsDown, Eye, EyeOff, Lock, Unlock, GripVertical, Layers,
+  Underline, Undo2, ChevronsUp, ChevronsDown,
+  AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal,
+  AlignEndHorizontal, AlignHorizontalSpaceAround, AlignVerticalSpaceAround, Eye, EyeOff, Lock, Unlock, GripVertical, Layers,
 } from 'lucide-react'
 import { auth, firestore } from '../../firebase/firebase'
 import { UserMyAppContext } from '../../Context/MyAppContext'
@@ -24,9 +27,12 @@ import { convertDriveUrl } from '../../../lib/driveUrl'
 import { notify } from '../../../lib/notifications'
 import {
   FONTS, MAX_IMPORT_SIDE, PAGE_SIZES, SERIAL_PROPS, cacheDriveBlob, designUrl, driveIdOf,
-  fromStoredJson, resolveDriveBlob, slugify, toStoredJson, uploadToPostFolder,
+  fromStoredJson, resolveDriveBlob, MAX_TEMPLATE_BYTES, type DesignAsset, type DesignTemplate, slugify, toStoredJson, uploadToPostFolder,
 } from '../../../lib/design'
 import CommentThread from '../CommentThread'
+import AssetsPanel from './AssetsPanel'
+import ColorInput from './ColorInput'
+import TemplatesPanel from './TemplatesPanel'
 
 type DObj = FabricObject & { driveId?: string; isBackground?: boolean; layerName?: string }
 type CanvasJson = Record<string, unknown> & { objects?: unknown[] }
@@ -105,13 +111,79 @@ async function renderPage(p: PageState): Promise<Blob> {
   return blob
 }
 
-/** Canvas JSON without the editor-only page clip. */
+/** Small JPEG data URL of a page (for template cards). */
+async function renderThumb(width: number, height: number, json: CanvasJson, maxW = 320): Promise<string> {
+  const sc = new StaticCanvas(document.createElement('canvas'), { width, height, enableRetinaScaling: false })
+  await sc.loadFromJSON(json)
+  sc.renderAll()
+  const url = sc.toDataURL({ format: 'jpeg', quality: 0.75, multiplier: Math.min(1, maxW / width) })
+  sc.dispose()
+  return url
+}
+
+const isEmptyPage = (p: PageState) =>
+  !p.stored && !p.imageUrl && (p.json?.objects?.length ?? 0) === 0
+
+/** Canvas JSON without the editor-only page clip or temporary click-through. */
 function serialize(c: Canvas): CanvasJson {
   const clip = c.clipPath
+  const passThrough = c.getObjects().filter((o) => (o as Linkable)._tempNoEvent)
   c.clipPath = undefined
+  passThrough.forEach((o) => { o.evented = true })
   const json = c.toObject(SERIAL_PROPS) as CanvasJson
+  passThrough.forEach((o) => { o.evented = false })
   c.clipPath = clip
   return json
+}
+
+// ── Frames (clip to shape) ───────────────────────────────────────────────────
+// A clipped image keeps its shape on the page as an invisible "frame" placed
+// just above it. The image's clipPath is a page-positioned copy of the frame,
+// re-synced whenever the frame changes, so the frame (the crop window) and the
+// image (its content) move, resize and rotate independently.
+// Links survive saving through ids: image.clipFrame = frame.uid, frame.frameFor = image.uid.
+type Linkable = FabricObject & {
+  uid?: string; clipFrame?: string; frameFor?: string; frameFill?: unknown; _tempNoEvent?: boolean
+}
+const newUid = () => Math.random().toString(36).slice(2, 10)
+const ensureUid = (o: FabricObject) => ((o as Linkable).uid ??= newUid())
+const byUid = (c: Canvas, uid?: string) =>
+  uid ? c.getObjects().find((o) => (o as Linkable).uid === uid) : undefined
+const frameOfImage = (c: Canvas, img: FabricObject) => byUid(c, (img as Linkable).clipFrame)
+const imageOfFrame = (c: Canvas, frame: FabricObject) => byUid(c, (frame as Linkable).frameFor)
+const isFrame = (o: FabricObject) => !!(o as Linkable).frameFor
+
+function syncClip(frame: FabricObject, img: FabricObject) {
+  const clip = img.clipPath as FabricObject | undefined
+  if (!clip) return
+  if (frame instanceof Circle) clip.set({ radius: frame.radius })
+  else if (frame instanceof Ellipse) clip.set({ rx: frame.rx, ry: frame.ry })
+  else if (frame instanceof Rect) clip.set({ width: frame.width, height: frame.height, rx: frame.rx, ry: frame.ry })
+  clip.set({ strokeWidth: frame.strokeWidth })
+  // calcTransformMatrix includes any group selection the frame is in
+  util.applyTransformToObject(clip, frame.calcTransformMatrix())
+  img.set({ dirty: true })
+}
+
+function syncAllClips(c: Canvas) {
+  for (const o of c.getObjects()) {
+    if (!isFrame(o)) continue
+    const img = imageOfFrame(c, o)
+    if (img) syncClip(o, img)
+  }
+}
+
+/** While a framed image is selected its frame lets clicks through, so the image can be dragged. */
+function updateFramePassThrough(c: Canvas) {
+  const act = c.getActiveObjects()
+  for (const o of c.getObjects()) {
+    if (!isFrame(o)) continue
+    const l = o as Linkable
+    const img = imageOfFrame(c, o)
+    const through = !!img && act.length === 1 && act[0] === img
+    if (through && !l._tempNoEvent) { l._tempNoEvent = true; o.evented = false }
+    else if (!through && l._tempNoEvent) { l._tempNoEvent = false; o.evented = true }
+  }
 }
 
 // ── Side handles: proportional by default, stretch with Ctrl ─────────────────
@@ -170,13 +242,31 @@ function prepareObject(o: FabricObject) {
   Object.assign(o, { _sideReady: true })
 }
 
+/**
+ * Text boxes created in the designer hug their text (autoWidth): the box is as
+ * wide as the longest line and grows or shrinks as the text changes. Setting a
+ * wrap width by hand (Ctrl + side handle) switches this off for that box.
+ */
+type AutoText = Textbox & { autoWidth?: boolean }
+function fitTextWidth(tb: FabricObject) {
+  const t = tb as AutoText
+  if (!(tb instanceof Textbox) || !t.autoWidth) return
+  // measure with no wrapping, then shrink the box to the longest line
+  t.set({ width: 100000 })
+  t.initDimensions()
+  const natural = Math.ceil(t.calcTextWidth())
+  t.set({ width: Math.max(natural + 2, Math.round((t.fontSize ?? 20) * 0.6)) })
+  t.initDimensions()
+  t.setCoords()
+}
+
 const isTypingTarget = (t: EventTarget | null) => {
   const el = t as HTMLElement | null
   return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT' || el.isContentEditable)
 }
 
 export default function DesignEditor({ postId, slide }: { postId: string; slide?: number }) {
-  const { user, isRegUser, loading: authLoading } = UserMyAppContext()
+  const { user, isRegUser, role, loading: authLoading } = UserMyAppContext()
 
   const [post, setPost] = useState<SMPost | null>(null)
   const [comments, setComments] = useState<SMComment[]>([])
@@ -187,6 +277,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const [busy, setBusy] = useState('')
   const [notice, setNotice] = useState('')
   const [showComments, setShowComments] = useState(true)
+  const [alignTo, setAlignTo] = useState<'selection' | 'page'>('selection')
+  const [leftTab, setLeftTab] = useState<'design' | 'assets' | 'templates'>('design')
+  const showError = useCallback((m: string) => setNotice(m), [])
   const [customSize, setCustomSize] = useState<{ w: string; h: string } | null>(null)
   const [renaming, setRenaming] = useState<{ obj: FabricObject; value: string } | null>(null)
   const dragLayer = useRef<FabricObject | null>(null)
@@ -205,6 +298,11 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const deletedRef = useRef<string[]>([])
   const openSeq = useRef(0)
   const fileRef = useRef<HTMLInputElement>(null)
+  const replaceFileRef = useRef<HTMLInputElement>(null)
+  /** Image waiting for a replacement picked from the asset library */
+  const [replaceTarget, setReplaceTarget] = useState<FabricImage | null>(null)
+  /** Image import in progress: shown on the canvas (and on the asset tile) */
+  const [importing, setImporting] = useState<{ label: string; progress?: number; assetId?: string } | null>(null)
   /** Page to open once the canvas exists */
   const pendingOpen = useRef<string | null>(null)
 
@@ -257,7 +355,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
             startId = np.id
           }
         }
-        if (list.length === 0) list.push(blankPage(postId))
+        // a brand-new design starts on the Templates tab
+        if (list.length === 0) { list.push(blankPage(postId)); setLeftTab('templates') }
         if (cancelled) return
         pagesRef.current = list
         setPagesState(list)
@@ -293,6 +392,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
   const changed = useCallback(() => {
     if (suppressRef.current) return
+    // frames may have moved (align, nudge, property change): keep crops in step
+    if (canvasRef.current) syncAllClips(canvasRef.current)
     const h = historyRef.current
     const s = snapshot()
     if (s === h.stack[h.idx]) return
@@ -401,16 +502,72 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       ctx.lineWidth = 1
       ctx.strokeRect(offsetRef.current.x - 0.5, offsetRef.current.y - 0.5, pg.width * z + 1, pg.height * z + 1)
       ctx.restore()
+
+      // a selected clipped image shows its hidden parts faintly, and its frame's outline,
+      // so it can be positioned inside the frame
+      const act = c.getActiveObjects()
+      const a = act.length === 1 ? act[0] : undefined
+      if (a instanceof FabricImage && a.clipPath) {
+        const v = c.viewportTransform
+        ctx.save()
+        ctx.transform(v[0], v[1], v[2], v[3], v[4], v[5])
+        ctx.save()
+        const m = a.calcTransformMatrix()
+        ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5])
+        ctx.globalAlpha = 0.3
+        ctx.drawImage(a.getElement(), -a.width / 2, -a.height / 2, a.width, a.height)
+        ctx.restore()
+        const frame = frameOfImage(c, a)
+        if (frame) {
+          const r = frame.getBoundingRect()
+          ctx.setLineDash([6 / z, 4 / z])
+          ctx.lineWidth = 1.5 / z
+          ctx.strokeStyle = '#7c3aed'
+          if (frame instanceof Rect && !frame.angle) ctx.strokeRect(r.left, r.top, r.width, r.height)
+          else {
+            const fm = frame.calcTransformMatrix()
+            ctx.transform(fm[0], fm[1], fm[2], fm[3], fm[4], fm[5])
+            ctx.beginPath()
+            if (frame instanceof Circle) ctx.arc(0, 0, frame.radius, 0, Math.PI * 2)
+            else if (frame instanceof Ellipse) ctx.ellipse(0, 0, frame.rx, frame.ry, 0, 0, Math.PI * 2)
+            else ctx.rect(-frame.width / 2, -frame.height / 2, frame.width, frame.height)
+            ctx.lineWidth = 1.5 / (z * Math.max(Math.abs(fm[0]), 0.0001))
+            ctx.stroke()
+          }
+        }
+        ctx.restore()
+      }
     })
     canvasRef.current = c
     const onChange = () => changed()
     c.on('object:added', onChange)
     c.on('object:removed', onChange)
     c.on('object:modified', onChange)
-    c.on('text:changed', onChange)
-    c.on('selection:created', rerender)
-    c.on('selection:updated', rerender)
-    c.on('selection:cleared', rerender)
+    c.on('text:changed', (e) => { fitTextWidth(e.target); c.requestRenderAll(); onChange() })
+    // a hand-set wrap width (Ctrl + side handle on text) stops auto-fitting
+    c.on('object:resizing', (e) => { if (e.target instanceof Textbox) Object.assign(e.target, { autoWidth: false }) })
+    const onSelect = () => { updateFramePassThrough(c); rerender() }
+    c.on('selection:created', onSelect)
+    c.on('selection:updated', onSelect)
+    c.on('selection:cleared', onSelect)
+    // keep crops following their frames live while dragging
+    const live = () => syncAllClips(c)
+    c.on('object:moving', live)
+    c.on('object:scaling', live)
+    c.on('object:rotating', live)
+    c.on('object:skewing', live)
+    c.on('object:resizing', live)
+    // double-click a frame to adjust its image; double-click the image to go back to the frame
+    c.on('mouse:dblclick', (e) => {
+      const t = e.target
+      if (!t) return
+      const other = isFrame(t) ? imageOfFrame(c, t) : (t as Linkable).clipFrame ? frameOfImage(c, t) : undefined
+      if (!other) return
+      c.setActiveObject(other)
+      updateFramePassThrough(c)
+      c.requestRenderAll()
+      rerender()
+    })
 
     const ro = new ResizeObserver(() => fit())
     if (areaRef.current) ro.observe(areaRef.current)
@@ -454,12 +611,16 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
   const addText = (heading: boolean) => {
     if (!page) return
-    add(new Textbox(heading ? 'Heading' : 'Your text here', {
-      left: page.width * 0.1, top: page.height * (heading ? 0.1 : 0.3), width: page.width * 0.8,
+    const tb = new Textbox(heading ? 'Heading' : 'Your text here', {
+      left: 0, top: page.height * (heading ? 0.1 : 0.3),
       originX: 'left', originY: 'top',
       fontSize: Math.round(page.width * (heading ? 0.08 : 0.04)),
       fontWeight: heading ? 'bold' : 'normal', fontFamily: 'Arial', fill: '#111827',
-    }))
+    })
+    Object.assign(tb, { autoWidth: true })
+    fitTextWidth(tb)
+    tb.set({ left: Math.round((page.width - (tb.width ?? 0)) / 2) }) // centred across the page
+    add(tb)
   }
 
   const addRect = () => page && add(new Rect({
@@ -477,29 +638,187 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     { stroke: '#111827', strokeWidth: Math.max(4, Math.round(page.width / 150)) },
   ))
 
-  const addImage = async (file: File) => {
-    if (!page || !post) return
-    setBusy('Uploading image…')
+  /** Adds an image centred on the page at up to 60% of its size. */
+  const placeImage = async (src: string, driveId: string) => {
+    if (!page) return
+    const img = await FabricImage.fromURL(src)
+    const s = Math.min((page.width * 0.6) / (img.width || 1), (page.height * 0.6) / (img.height || 1), 1)
+    img.set({
+      originX: 'left', originY: 'top', scaleX: s, scaleY: s,
+      left: (page.width - (img.width || 0) * s) / 2, top: (page.height - (img.height || 0) * s) / 2,
+    })
+    Object.assign(img, { driveId })
+    add(img)
+  }
+
+  // ── Replace image ───────────────────────────────────────────────────────────
+  // Swaps the picture inside the existing image object, so its position,
+  // rotation, opacity, layer, name and frame are all kept. The new picture fits
+  // the old one's box; in a frame (or as a slide background) it fills it instead.
+  const replaceImageSrc = async (img: FabricImage, src: string, driveId: string) => {
+    if (!c) return
+    const frame = frameOfImage(c, img)
+    let center = img.getCenterPoint()
+    const prevW = img.getScaledWidth()
+    const prevH = img.getScaledHeight()
+    await img.setSrc(src)
+    const el = img.getElement() as HTMLImageElement
+    const w = el.naturalWidth || el.width || 1
+    const h = el.naturalHeight || el.height || 1
+    img.set({ width: w, height: h, cropX: 0, cropY: 0 })
+    let scale: number
+    if (frame) {
+      const r = frame.getBoundingRect()
+      scale = Math.max(r.width / w, r.height / h)
+      center = frame.getCenterPoint()
+    } else if ((img as DObj).isBackground) {
+      scale = Math.max(prevW / w, prevH / h)
+    } else {
+      scale = Math.min(prevW / w, prevH / h)
+    }
+    img.set({ scaleX: scale, scaleY: scale, dirty: true })
+    img.setPositionByOrigin(center, 'center', 'center')
+    img.setCoords()
+    Object.assign(img, { driveId })
+    if (frame) syncClip(frame, img)
+    c.requestRenderAll()
+    changed()
+  }
+
+  const replaceFromFile = async (file: File) => {
+    const img = active
+    if (!(img instanceof FabricImage) || !post) return
+    const label = 'Uploading replacement image'
+    setImporting({ label, progress: 0 })
     try {
       const ext = file.name.split('.').pop() || 'png'
       const named = new File([file], `${slugify(post.title)}_asset_${Date.now()}.${ext}`, { type: file.type })
-      const link = await uploadToPostFolder(named, postId, post.title)
+      const driveId = driveIdOf(await uploadToPostFolder(named, postId, post.title, (f) => setImporting({ label, progress: f })))
+      setImporting({ label: 'Placing image' })
+      if (!driveId) throw new Error('Upload did not return a Drive file')
+      const local = URL.createObjectURL(file)
+      cacheDriveBlob(driveId, local)
+      await replaceImageSrc(img, local, driveId)
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Could not replace the image')
+    } finally {
+      setImporting(null)
+    }
+  }
+
+  const insertAsset = async (a: DesignAsset) => {
+    const target = replaceTarget && c?.getObjects().includes(replaceTarget) ? replaceTarget : null
+    if (importing) return
+    setImporting({ label: `${target ? 'Replacing with' : 'Importing'} ${a.name}`, assetId: a.id })
+    try {
+      const src = await resolveDriveBlob(a.driveId, await idToken())
+      if (target) {
+        await replaceImageSrc(target, src, a.driveId)
+        setReplaceTarget(null)
+        setLeftTab('design')
+        c?.setActiveObject(target)
+        c?.requestRenderAll()
+        return
+      }
+      await placeImage(src, a.driveId)
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Could not add the asset')
+    } finally {
+      setImporting(null)
+    }
+  }
+
+  /** Puts the selected image into the shared asset library. */
+  const addSelectedToAssets = async () => {
+    const img = active as (FabricImage & DObj) | undefined
+    if (!img?.driveId || !user) return
+    const name = window.prompt('Name for this asset', 'Image')?.trim()
+    if (!name) return
+    try {
+      await addDoc(collection(firestore, 'designAssets'), {
+        name, driveId: img.driveId, url: `https://drive.google.com/file/d/${img.driveId}/view`,
+        width: img.width, height: img.height,
+        uploadedBy: { email: user.email ?? '', name: user.displayName || 'User' },
+        createdAt: serverTimestamp(),
+      })
+      setNotice(`Added "${name}" to the asset library.`)
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Could not add to the library')
+    }
+  }
+
+  // ── Templates ───────────────────────────────────────────────────────────────
+  const saveTemplate = async (name: string, scope: 'page' | 'all') => {
+    if (!user || !c) return
+    stashCurrent()
+    const list = scope === 'all' ? pagesRef.current : pagesRef.current.filter((p) => p.id === currentRef.current)
+    const token = await idToken()
+    const pagesOut = list.map((p) => ({
+      width: p.width, height: p.height, json: p.json ? toStoredJson(p.json) : p.stored,
+    }))
+    const firstJson = list[0].json ?? await fromStoredJson(list[0].stored, token)
+    const thumb = await renderThumb(list[0].width, list[0].height, firstJson)
+    const size = pagesOut.reduce((n, x) => n + x.json.length, 0) + thumb.length
+    if (size > MAX_TEMPLATE_BYTES) throw new Error('This design is too large to save as one template. Try saving a single page.')
+    await addDoc(collection(firestore, 'designTemplates'), {
+      name, pages: pagesOut, thumb,
+      sourcePostId: postId, sourcePostTitle: post?.title ?? '',
+      createdBy: { email: user.email ?? '', name: user.displayName || 'User' },
+      createdAt: serverTimestamp(),
+    })
+    setNotice(`Saved template "${name}".`)
+  }
+
+  /** Adds a template's pages after the current page (or replaces an empty design). */
+  const applyTemplate = async (t: DesignTemplate) => {
+    if (!t.pages?.length) return
+    setBusy(`Adding "${t.name}"…`)
+    try {
+      stashCurrent()
+      const token = await idToken()
+      const fresh: PageState[] = []
+      for (const tp of t.pages) {
+        fresh.push({
+          id: newPageId(postId), width: tp.width, height: tp.height,
+          json: await fromStoredJson(tp.json, token), stored: '',
+          imageUrl: null, dirtySlide: true, dirtyDoc: true,
+        })
+      }
+      const list = pagesRef.current
+      const replaceEmpty = list.length === 1 && isEmptyPage(list[0])
+      setPages((ps) => {
+        if (replaceEmpty) return fresh
+        const i = ps.findIndex((x) => x.id === currentRef.current)
+        return [...ps.slice(0, i + 1), ...fresh, ...ps.slice(i + 1)]
+      })
+      if (replaceEmpty) currentRef.current = null
+      await openPage(fresh[0].id, { stash: false })
+      setLeftTab('design')
+    } catch (e) {
+      setNotice(e instanceof Error ? e.message : 'Could not use the template')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  const addImage = async (file: File) => {
+    if (!page || !post) return
+    const label = 'Uploading image'
+    setImporting({ label, progress: 0 })
+    try {
+      const ext = file.name.split('.').pop() || 'png'
+      const named = new File([file], `${slugify(post.title)}_asset_${Date.now()}.${ext}`, { type: file.type })
+      const link = await uploadToPostFolder(named, postId, post.title, (f) => setImporting({ label, progress: f }))
+      setImporting({ label: 'Placing image' })
       const driveId = driveIdOf(link)
       if (!driveId) throw new Error('Upload did not return a Drive file')
       const local = URL.createObjectURL(file)
       cacheDriveBlob(driveId, local)
-      const img = await FabricImage.fromURL(local)
-      const s = Math.min((page.width * 0.6) / (img.width || 1), (page.height * 0.6) / (img.height || 1), 1)
-      img.set({
-        originX: 'left', originY: 'top', scaleX: s, scaleY: s,
-        left: (page.width - (img.width || 0) * s) / 2, top: (page.height - (img.height || 0) * s) / 2,
-      })
-      Object.assign(img, { driveId })
-      add(img)
+      await placeImage(local, driveId)
     } catch (e) {
       setNotice(e instanceof Error ? e.message : 'Image upload failed')
     } finally {
-      setBusy('')
+      setImporting(null)
     }
   }
 
@@ -507,9 +826,222 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const setProps = (props: Record<string, unknown>) => {
     if (!c) return
     const objs = c.getActiveObjects()
-    objs.forEach((o) => { o.set(props as Partial<FabricObject>); o.setCoords() })
+    objs.forEach((o) => { o.set(props as Partial<FabricObject>); fitTextWidth(o); o.setCoords() })
     c.requestRenderAll()
     changed()
+  }
+
+  // ── Align & distribute ──────────────────────────────────────────────────────
+  // One item: relative to the page. Several: relative to the selection's
+  // outer edges, or to the page when "Page" is chosen.
+  type Box = { o: FabricObject; l: number; t: number; w: number; h: number }
+
+  const arrange = (fn: (boxes: Box[]) => void) => {
+    if (!c) return
+    const objs = c.getActiveObjects()
+    if (!objs.length) return
+    // leave the group selection first so every object has page coordinates
+    c.discardActiveObject()
+    const boxes = objs.map((o) => {
+      const r = o.getBoundingRect()
+      return { o, l: r.left, t: r.top, w: r.width, h: r.height }
+    })
+    fn(boxes)
+    objs.forEach((o) => o.setCoords())
+    c.setActiveObject(objs.length > 1 ? new ActiveSelection(objs, { canvas: c }) : objs[0])
+    c.requestRenderAll()
+    changed()
+  }
+
+  const moveBy = (o: FabricObject, dx: number, dy: number) =>
+    o.set({ left: (o.left ?? 0) + dx, top: (o.top ?? 0) + dy })
+
+  const align = (edge: 'left' | 'hcenter' | 'right' | 'top' | 'vcenter' | 'bottom') => arrange((boxes) => {
+    if (!page) return
+    const toPage = boxes.length === 1 || alignTo === 'page'
+    const L = toPage ? 0 : Math.min(...boxes.map((b) => b.l))
+    const R = toPage ? page.width : Math.max(...boxes.map((b) => b.l + b.w))
+    const T = toPage ? 0 : Math.min(...boxes.map((b) => b.t))
+    const B = toPage ? page.height : Math.max(...boxes.map((b) => b.t + b.h))
+    for (const b of boxes) {
+      if (edge === 'left') moveBy(b.o, L - b.l, 0)
+      else if (edge === 'hcenter') moveBy(b.o, (L + R) / 2 - (b.l + b.w / 2), 0)
+      else if (edge === 'right') moveBy(b.o, R - (b.l + b.w), 0)
+      else if (edge === 'top') moveBy(b.o, 0, T - b.t)
+      else if (edge === 'vcenter') moveBy(b.o, 0, (T + B) / 2 - (b.t + b.h / 2))
+      else moveBy(b.o, 0, B - (b.t + b.h))
+    }
+  })
+
+  /**
+   * Equal gaps between items. With 3+ items (relative to the selection) the
+   * outermost items stay put; otherwise the items are spread across the page
+   * with equal space before, between and after them.
+   */
+  const distribute = (axis: 'h' | 'v') => arrange((boxes) => {
+    if (!page) return
+    const pos = (b: Box) => (axis === 'h' ? b.l : b.t)
+    const size = (b: Box) => (axis === 'h' ? b.w : b.h)
+    const sorted = [...boxes].sort((a, b) => pos(a) - pos(b))
+    const total = sorted.reduce((n, b) => n + size(b), 0)
+    let cur: number
+    let gap: number
+    if (sorted.length >= 3 && alignTo === 'selection') {
+      const start = pos(sorted[0])
+      const end = pos(sorted[sorted.length - 1]) + size(sorted[sorted.length - 1])
+      gap = (end - start - total) / (sorted.length - 1)
+      cur = start
+    } else {
+      const span = axis === 'h' ? page.width : page.height
+      gap = (span - total) / (sorted.length + 1)
+      cur = gap
+    }
+    for (const b of sorted) {
+      const d = cur - pos(b)
+      moveBy(b.o, axis === 'h' ? d : 0, axis === 'v' ? d : 0)
+      cur += size(b) + gap
+    }
+  })
+
+  // ── Clip to shape (frames) ──────────────────────────────────────────────────
+  // See the Frames notes at the top: the shape stays on the page as an
+  // invisible frame and the image is clipped to a page-positioned copy of it.
+  const isShape = (o: FabricObject) => o instanceof Rect || o instanceof Circle || o instanceof Ellipse
+
+  /** An image plus one plain shape selected together. */
+  const clipPair = () => {
+    const objs = c?.getActiveObjects() ?? []
+    if (objs.length !== 2) return null
+    const img = objs.find((o) => o instanceof FabricImage)
+    const shape = objs.find((o) => o !== img && isShape(o) && !isFrame(o))
+    return img && shape ? { img, shape } : null
+  }
+
+  /** Detaches an image from its frame. The frame becomes a normal, visible shape again. */
+  const unlink = (img: FabricObject, frame?: FabricObject) => {
+    img.set({ clipPath: undefined, dirty: true })
+    delete (img as Linkable).clipFrame
+    if (frame) {
+      const f = frame as Linkable
+      frame.set({ fill: (f.frameFill as string) || '#3b82f6', opacity: 0.5 })
+      if (f._tempNoEvent) { f._tempNoEvent = false; frame.evented = true }
+      delete f.frameFor
+      delete f.frameFill
+    }
+  }
+
+  /** Makes `frame` the crop window of `img`, stacked just above it. */
+  const linkFrame = async (img: FabricObject, frame: FabricObject) => {
+    if (!c) return
+    const oldFrame = frameOfImage(c, img)
+    if (oldFrame && oldFrame !== frame) {
+      unlink(img, oldFrame)
+      suppressRef.current = true
+      c.remove(oldFrame)
+      suppressRef.current = false
+    }
+    const clip = await frame.clone()
+    clip.set({ absolutePositioned: true, fill: '#000000', stroke: null, opacity: 1 })
+    const f = frame as Linkable
+    Object.assign(img, { clipFrame: ensureUid(frame) })
+    ensureUid(img)
+    f.frameFor = (img as Linkable).uid
+    f.frameFill = frame.fill
+    frame.set({ fill: 'rgba(0,0,0,0)', opacity: 1, selectable: true, evented: true })
+    img.set({ clipPath: clip, dirty: true })
+    suppressRef.current = true
+    c.remove(frame)
+    c.insertAt(c.getObjects().indexOf(img) + 1, frame)
+    suppressRef.current = false
+    syncClip(frame, img)
+  }
+
+  const clipToSelectedShape = async () => {
+    const pair = clipPair()
+    if (!c || !pair) return
+    c.discardActiveObject() // back to page coordinates
+    await linkFrame(pair.img, pair.shape)
+    c.setActiveObject(pair.shape)
+    updateFramePassThrough(c)
+    c.requestRenderAll()
+    changed()
+  }
+
+  /** Frames the selected image (or the image of the selected frame) with a ready-made shape. */
+  const clipToPreset = async (kind: 'circle' | 'rounded' | 'ellipse') => {
+    if (!c || !active) return
+    const img = active instanceof FabricImage ? active : isFrame(active) ? imageOfFrame(c, active) : undefined
+    if (!img) return
+    const center = img.getCenterPoint()
+    const w = img.getScaledWidth()
+    const h = img.getScaledHeight()
+    const m = Math.min(w, h)
+    const base = {
+      left: center.x, top: center.y, originX: 'center' as const, originY: 'center' as const,
+      angle: img.angle ?? 0, fill: '#3b82f6', strokeWidth: 0,
+    }
+    const frame = kind === 'circle' ? new Circle({ ...base, radius: m / 2 })
+      : kind === 'ellipse' ? new Ellipse({ ...base, rx: w / 2, ry: h / 2 })
+      : new Rect({ ...base, width: w, height: h, rx: m * 0.12, ry: m * 0.12 })
+    prepareObject(frame)
+    c.discardActiveObject()
+    suppressRef.current = true
+    c.add(frame)
+    suppressRef.current = false
+    await linkFrame(img, frame)
+    c.setActiveObject(frame)
+    updateFramePassThrough(c)
+    c.requestRenderAll()
+    changed()
+  }
+
+  /** Removes the clip; the frame comes back as a half-transparent shape above the image. */
+  const releaseClip = () => {
+    if (!c || !active) return
+    const img = active instanceof FabricImage ? active : isFrame(active) ? imageOfFrame(c, active) : undefined
+    if (!img?.clipPath) return
+    const frame = frameOfImage(c, img)
+    if (frame) {
+      unlink(img, frame)
+      c.setActiveObject(frame)
+    } else {
+      // older designs: clip stored inside the image, in its own coordinates
+      const clip = img.clipPath as FabricObject
+      const m = util.multiplyTransformMatrices(img.calcTransformMatrix(), clip.calcTransformMatrix())
+      img.set({ clipPath: undefined, dirty: true })
+      util.applyTransformToObject(clip, m)
+      clip.set({ opacity: 0.5, selectable: true, evented: true, absolutePositioned: false })
+      prepareObject(clip)
+      suppressRef.current = true
+      c.insertAt(c.getObjects().indexOf(img) + 1, clip)
+      suppressRef.current = false
+      c.setActiveObject(clip)
+    }
+    updateFramePassThrough(c)
+    c.requestRenderAll()
+    changed()
+  }
+
+  /** Selects the image and its frame together, to move them as one. */
+  const selectWithPartner = () => {
+    if (!c || !active) return
+    const partner = isFrame(active) ? imageOfFrame(c, active) : frameOfImage(c, active)
+    if (!partner) return
+    c.setActiveObject(new ActiveSelection([active, partner], { canvas: c }))
+    updateFramePassThrough(c)
+    c.requestRenderAll()
+    rerender()
+  }
+
+  /** Images and frames are deleted / duplicated together with their partner. */
+  const withPartners = (objs: FabricObject[]) => {
+    if (!c) return objs
+    const out = new Set(objs)
+    for (const o of objs) {
+      const p = isFrame(o) ? imageOfFrame(c, o) : frameOfImage(c, o)
+      if (p) out.add(p)
+    }
+    return [...out]
   }
 
   const removeSelected = () => {
@@ -518,6 +1050,17 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     if (!objs.length) return
     c.discardActiveObject()
     suppressRef.current = true
+    for (const o of objs) {
+      if (isFrame(o)) {
+        // deleting just the frame un-crops its image
+        const img = imageOfFrame(c, o)
+        if (img && !objs.includes(img)) unlink(img)
+      } else if ((o as Linkable).clipFrame) {
+        // deleting the image takes its (invisible) frame with it
+        const frame = frameOfImage(c, o)
+        if (frame && !objs.includes(frame)) c.remove(frame)
+      }
+    }
     objs.forEach((o) => c.remove(o))
     suppressRef.current = false
     c.requestRenderAll()
@@ -526,20 +1069,38 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
   const duplicate = async () => {
     if (!c) return
-    const objs = c.getActiveObjects()
-    if (!objs.length) return
+    const selected = c.getActiveObjects()
+    if (!selected.length) return
     c.discardActiveObject()
+    const objs = withPartners(selected)
+      .sort((a, b) => c.getObjects().indexOf(a) - c.getObjects().indexOf(b))
     suppressRef.current = true
     const clones: FabricObject[] = []
+    const idMap = new Map<string, string>()
     for (const o of objs) {
       const k = await o.clone(SERIAL_PROPS)
       k.set({ left: (o.left ?? 0) + 30, top: (o.top ?? 0) + 30 })
+      const oldId = (o as Linkable).uid
+      const nid = newUid()
+      Object.assign(k, { uid: nid })
+      if (oldId) idMap.set(oldId, nid)
       prepareObject(k)
       c.add(k)
       clones.push(k)
     }
+    // point the copies' links at each other
+    for (const k of clones) {
+      const l = k as Linkable
+      if (l.clipFrame) l.clipFrame = idMap.get(l.clipFrame)
+      if (l.frameFor) l.frameFor = idMap.get(l.frameFor)
+    }
+    syncAllClips(c)
     suppressRef.current = false
-    if (clones.length === 1) c.setActiveObject(clones[0])
+    // select the copies of what was selected (a partner tags along unselected)
+    const picked = clones.filter((_, i) => selected.includes(objs[i]))
+    const pick = picked.length ? picked : clones
+    c.setActiveObject(pick.length === 1 ? pick[0] : new ActiveSelection(pick, { canvas: c }))
+    updateFramePassThrough(c)
     c.requestRenderAll()
     changed()
   }
@@ -625,9 +1186,11 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     if (d.layerName) return d.layerName
     if (d.isBackground) return 'Slide image (background)'
     if (o instanceof Textbox) return (o.text || 'Text').replace(/\s+/g, ' ').slice(0, 28) || 'Text'
-    if (o instanceof FabricImage) return 'Image'
+    if (o instanceof FabricImage) return o.clipPath ? 'Image (in frame)' : 'Image'
+    if (isFrame(o)) return o instanceof Circle ? 'Frame (circle)' : o instanceof Ellipse ? 'Frame (oval)' : 'Frame (box)'
     if (o instanceof Rect) return 'Box'
     if (o instanceof Circle) return 'Circle'
+    if (o instanceof Ellipse) return 'Oval'
     if (o instanceof Line) return 'Line'
     return 'Object'
   }
@@ -866,10 +1429,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const slideIndex = page?.imageUrl && post ? (post.images || []).indexOf(page.imageUrl) : -1
   const isAssignee = !!post && (post.assignedTo ? post.assignedTo === user.email : post.createdBy?.uid === user.uid)
   const anyDirty = pages.some((p) => p.dirtySlide)
+  const selCount = c?.getActiveObjects().length ?? 0
   const isText = active instanceof Textbox
   const text = isText ? (active as Textbox) : null
-  const fill = typeof active?.fill === 'string' ? active.fill : '#000000'
-  const stroke = typeof active?.stroke === 'string' ? active.stroke : '#000000'
   const hasBg = !!c?.getObjects().some((o) => (o as DObj).isBackground)
   const stack = c?.getObjects() ?? []
   const layers = [...stack].reverse()
@@ -980,6 +1542,47 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       <div className="flex-1 flex min-h-0">
         {/* ── Left: tools + properties ── */}
         <aside className="w-60 bg-white border-r border-gray-200 overflow-y-auto p-3 space-y-5 flex-shrink-0">
+          <div className="flex rounded-lg bg-gray-100 p-0.5 text-[11px] font-medium">
+            {([['design', 'Design'], ['assets', 'Assets'], ['templates', 'Templates']] as const).map(([k, l]) => (
+              <button
+                key={k}
+                onClick={() => { setLeftTab(k); if (k !== 'assets') setReplaceTarget(null) }}
+                className={`flex-1 py-1 rounded-md ${leftTab === k ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500 hover:text-gray-700'}`}
+              >
+                {l}
+              </button>
+            ))}
+          </div>
+
+          {leftTab === 'assets' && replaceTarget && (
+            <div className="text-[11px] bg-purple-50 text-purple-800 border border-purple-200 rounded-lg px-2 py-1.5 flex items-start gap-2">
+              <span className="flex-1">Pick an image to replace the selected one.</span>
+              <button onClick={() => { setReplaceTarget(null); setLeftTab('design') }} className="text-purple-500 hover:text-purple-800">Cancel</button>
+            </div>
+          )}
+
+          {leftTab === 'assets' && user && (
+            <AssetsPanel
+              me={{ email: user.email ?? '', name: user.displayName || 'User' }}
+              isAdmin={role === 'admin'}
+              onInsert={insertAsset}
+              importingId={importing?.assetId}
+              onError={showError}
+            />
+          )}
+
+          {leftTab === 'templates' && user && (
+            <TemplatesPanel
+              me={{ email: user.email ?? '', name: user.displayName || 'User' }}
+              isAdmin={role === 'admin'}
+              pageCount={pages.length}
+              onSave={saveTemplate}
+              onUse={applyTemplate}
+              onError={showError}
+            />
+          )}
+
+          {leftTab === 'design' && (<>
           <div>
             <span className={label}>Add</span>
             <div className="grid grid-cols-3 gap-1.5">
@@ -998,15 +1601,10 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
           <div>
             <span className={label}>Page</span>
-            <label className="flex items-center justify-between text-xs text-gray-600">
-              Background
-              <input
-                type="color"
-                value={typeof c?.backgroundColor === 'string' ? c.backgroundColor : '#ffffff'}
-                onChange={(e) => setBackground(e.target.value)}
-                className="w-8 h-6 border border-gray-200 rounded cursor-pointer"
-              />
-            </label>
+            <div className="space-y-1 text-xs text-gray-600">
+              <span>Background</span>
+              <ColorInput label="Background" value={c?.backgroundColor} fallback="#ffffff" onChange={setBackground} />
+            </div>
             {hasBg && (
               <button onClick={unlockBackground} className="mt-2 text-[11px] text-blue-600 hover:underline">
                 Unlock slide image to move or resize it
@@ -1016,7 +1614,42 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
           {active ? (
             <div className="space-y-3">
-              <span className={label}>Selected {isText ? 'text' : 'object'}</span>
+              <span className={label}>
+                {selCount > 1 ? `${selCount} items selected` : `Selected ${isText ? 'text' : 'object'}`}
+              </span>
+
+              {/* Align & space evenly */}
+              <div className="space-y-1.5 pb-2 border-b border-gray-100">
+                {selCount > 1 && (
+                  <div className="flex items-center gap-1 text-[10px] text-gray-500">
+                    Align to
+                    <div className="flex rounded-md bg-gray-100 p-0.5 ml-auto">
+                      {(['selection', 'page'] as const).map((k) => (
+                        <button
+                          key={k}
+                          onClick={() => setAlignTo(k)}
+                          className={`px-1.5 py-0.5 rounded capitalize ${alignTo === k ? 'bg-white shadow-sm text-gray-800' : ''}`}
+                        >
+                          {k}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+                <div className="flex items-center justify-between">
+                  <button className={iconBtn} onClick={() => align('left')} title="Align left"><AlignStartVertical size={15} /></button>
+                  <button className={iconBtn} onClick={() => align('hcenter')} title="Centre horizontally"><AlignCenterVertical size={15} /></button>
+                  <button className={iconBtn} onClick={() => align('right')} title="Align right"><AlignEndVertical size={15} /></button>
+                  <button className={iconBtn} onClick={() => align('top')} title="Align top"><AlignStartHorizontal size={15} /></button>
+                  <button className={iconBtn} onClick={() => align('vcenter')} title="Centre vertically"><AlignCenterHorizontal size={15} /></button>
+                  <button className={iconBtn} onClick={() => align('bottom')} title="Align bottom"><AlignEndHorizontal size={15} /></button>
+                </div>
+                <div className="flex items-center gap-1 text-[10px] text-gray-500">
+                  Space evenly
+                  <button className={`${iconBtn} ml-auto`} onClick={() => distribute('h')} title="Space evenly horizontally"><AlignHorizontalSpaceAround size={15} /></button>
+                  <button className={iconBtn} onClick={() => distribute('v')} title="Space evenly vertically"><AlignVerticalSpaceAround size={15} /></button>
+                </div>
+              </div>
 
               {text && (
                 <>
@@ -1043,24 +1676,31 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                     <button className={toggle(text.textAlign === 'left')} onClick={() => setProp('textAlign', 'left')} title="Align left"><AlignLeft size={14} /></button>
                     <button className={toggle(text.textAlign === 'center')} onClick={() => setProp('textAlign', 'center')} title="Align center"><AlignCenter size={14} /></button>
                     <button className={toggle(text.textAlign === 'right')} onClick={() => setProp('textAlign', 'right')} title="Align right"><AlignRight size={14} /></button>
+                    {!(text as AutoText).autoWidth && (
+                      <button
+                        className="ml-auto text-[10px] text-blue-600 hover:underline"
+                        onClick={() => { Object.assign(text, { autoWidth: true }); fitTextWidth(text); c?.requestRenderAll(); changed() }}
+                        title="Shrink the box to the width of the text"
+                      >
+                        Fit box to text
+                      </button>
+                    )}
                   </div>
                 </>
               )}
 
-              {!(active instanceof FabricImage) && !(active instanceof Line) && (
-                <label className="flex items-center justify-between text-xs text-gray-600">
-                  {isText ? 'Text colour' : 'Fill'}
-                  <input type="color" value={fill} onChange={(e) => setProp('fill', e.target.value)}
-                    className="w-8 h-6 border border-gray-200 rounded cursor-pointer" />
-                </label>
+              {!(active instanceof FabricImage) && !(active instanceof Line) && !isFrame(active) && (
+                <div className="space-y-1 text-xs text-gray-600">
+                  <span>{isText ? 'Text colour' : 'Fill'}</span>
+                  <ColorInput label={isText ? 'Text colour' : 'Fill'} value={active.fill} onChange={(v) => setProp('fill', v)} />
+                </div>
               )}
               {!isText && !(active instanceof FabricImage) && (
                 <>
-                  <label className="flex items-center justify-between text-xs text-gray-600">
-                    {active instanceof Line ? 'Colour' : 'Border'}
-                    <input type="color" value={stroke} onChange={(e) => setProp('stroke', e.target.value)}
-                      className="w-8 h-6 border border-gray-200 rounded cursor-pointer" />
-                  </label>
+                  <div className="space-y-1 text-xs text-gray-600">
+                    <span>{active instanceof Line ? 'Colour' : 'Border'}</span>
+                    <ColorInput label={active instanceof Line ? 'Colour' : 'Border'} value={active.stroke} onChange={(v) => setProp('stroke', v)} />
+                  </div>
                   <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
                     {active instanceof Line ? 'Thickness' : 'Border width'}
                     <input type="range" min={0} max={60} value={active.strokeWidth ?? 0}
@@ -1081,6 +1721,89 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                 <input type="range" min={0.05} max={1} step={0.05} value={active.opacity ?? 1}
                   onChange={(e) => setProp('opacity', Number(e.target.value))} className="w-24" />
               </label>
+
+              {/* Clip to shape */}
+              {(() => {
+                const pair = clipPair()
+                if (pair) {
+                  return (
+                    <button
+                      onClick={clipToSelectedShape}
+                      className="w-full text-[11px] bg-purple-50 text-purple-700 border border-purple-200 rounded-lg px-2 py-1.5 hover:bg-purple-100"
+                    >
+                      ✂ Clip image to this shape
+                    </button>
+                  )
+                }
+                const frameSel = !!c && isFrame(active)
+                if (!(active instanceof FabricImage) && !frameSel) return null
+                const framed = frameSel || !!active.clipPath
+                const partner = c && (frameSel ? imageOfFrame(c, active) : frameOfImage(c, active))
+                const chip = 'flex-1 text-[11px] border border-gray-200 rounded-md py-1 hover:bg-gray-50'
+                return (
+                  <div className="space-y-1">
+                    <span className="text-[10px] text-gray-500">
+                      {frameSel ? 'Frame — moving it changes the crop' : framed ? 'Image in frame — moving it changes what shows' : 'Clip to shape'}
+                    </span>
+                    <div className="flex gap-1">
+                      <button className={chip} onClick={() => clipToPreset('circle')} title="Crop to a circle">◯ Circle</button>
+                      <button className={chip} onClick={() => clipToPreset('rounded')} title="Crop to a rounded rectangle">▢ Rounded</button>
+                      <button className={chip} onClick={() => clipToPreset('ellipse')} title="Crop to an ellipse">⬭ Oval</button>
+                    </div>
+                    {framed ? (
+                      <div className="flex flex-wrap gap-x-3 gap-y-1">
+                        {partner && (
+                          <button
+                            onClick={() => { c!.setActiveObject(partner); updateFramePassThrough(c!); c!.requestRenderAll(); rerender() }}
+                            className="text-[11px] text-blue-600 hover:underline"
+                          >
+                            {frameSel ? 'Adjust image' : 'Select frame'}
+                          </button>
+                        )}
+                        {partner && (
+                          <button onClick={selectWithPartner} className="text-[11px] text-blue-600 hover:underline" title="Select both to move them together">
+                            Move together
+                          </button>
+                        )}
+                        <button onClick={releaseClip} className="text-[11px] text-red-500 hover:underline">Release clip</button>
+                        <p className="w-full text-[10px] text-gray-400 leading-snug">Double-click to switch between the frame and its image.</p>
+                      </div>
+                    ) : (
+                      <p className="text-[10px] text-gray-400 leading-snug">
+                        Or draw a box or circle over the image, Shift-click to select both, and clip to it.
+                      </p>
+                    )}
+                  </div>
+                )
+              })()}
+
+              {active instanceof FabricImage && (
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[10px] text-gray-500">Replace image:</span>
+                  <button
+                    onClick={() => replaceFileRef.current?.click()}
+                    className="text-[11px] border border-gray-200 rounded-md px-2 py-0.5 hover:bg-gray-50"
+                  >
+                    Upload…
+                  </button>
+                  <button
+                    onClick={() => { setReplaceTarget(active); setLeftTab('assets') }}
+                    className="text-[11px] border border-gray-200 rounded-md px-2 py-0.5 hover:bg-gray-50"
+                  >
+                    From library
+                  </button>
+                  <input
+                    ref={replaceFileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
+                    onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) replaceFromFile(f) }}
+                  />
+                </div>
+              )}
+
+              {active instanceof FabricImage && (active as DObj).driveId && (
+                <button onClick={addSelectedToAssets} className="text-[11px] text-blue-600 hover:underline">
+                  + Add to asset library
+                </button>
+              )}
 
               <div className="flex items-center gap-1 flex-wrap pt-1 border-t border-gray-100">
                 <button className={iconBtn} onClick={() => layer('top')} title="Bring to front"><ChevronsUp size={15} /></button>
@@ -1167,6 +1890,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
               </ul>
             )}
           </div>
+          </>)}
         </aside>
 
         {/* ── Centre: canvas + page strip ── */}
@@ -1175,6 +1899,24 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
             <div ref={hostRef} className="absolute inset-0" />
             {status === 'loading' && (
               <p className="absolute text-sm text-gray-400 animate-pulse">Loading design…</p>
+            )}
+            {importing && (
+              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                <div className="bg-white/95 backdrop-blur-sm shadow-xl border border-gray-200 rounded-2xl px-5 py-4 w-64 text-center">
+                  <div className="mx-auto mb-2 w-8 h-8 rounded-full border-[3px] border-blue-100 border-t-blue-600 animate-spin" />
+                  <p className="text-sm font-medium text-gray-800 truncate">{importing.label}…</p>
+                  {importing.progress !== undefined ? (
+                    <>
+                      <div className="mt-2 h-1.5 rounded-full bg-gray-100 overflow-hidden">
+                        <div className="h-full bg-blue-600 transition-[width] duration-150" style={{ width: `${Math.round(importing.progress * 100)}%` }} />
+                      </div>
+                      <p className="mt-1 text-[11px] text-gray-500 tabular-nums">{Math.round(importing.progress * 100)}%</p>
+                    </>
+                  ) : (
+                    <p className="mt-1 text-[11px] text-gray-500">This may take a few seconds</p>
+                  )}
+                </div>
+              </div>
             )}
           </div>
 
