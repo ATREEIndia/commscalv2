@@ -28,6 +28,8 @@ function eventLabel(event: HistoryEvent): string {
       return 'Added an image'
     case 'image_removed':
       return 'Removed an image'
+    case 'design_saved':
+      return `Updated ${event.after ?? 'slides'} from the design editor`
     case 'image_reordered':
       return 'Reordered images'
     case 'schedule_changed':

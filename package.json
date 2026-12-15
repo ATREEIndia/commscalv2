@@ -16,6 +16,7 @@
     "date-fns": "^4.1.0",
     "dayjs": "^1.11.20",
     "diff": "^9.0.0",
+    "fabric": "^7.4.0",
     "firebase": "^12.2.1",
     "firebase-admin": "^13.10.0",
     "formidable": "^3.5.4",

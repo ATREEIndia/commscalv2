@@ -23,6 +23,8 @@ type Props = {
   isAssignee: boolean
   creatorEmail?: string
   assigneeEmail?: string
+  /** Opens a slide in the designer; registered users only */
+  onEditSlide?: (index: number) => void
   onClose: () => void
 }
 
@@ -74,7 +76,7 @@ function MediaSlide({ url }: { url: string }) {
 
 export default function PostDetailLightbox({
   images, initialIndex, postId, postTitle, comments, currentUser, isAssignee,
-  creatorEmail, assigneeEmail, onClose,
+  creatorEmail, assigneeEmail, onEditSlide, onClose,
 }: Props) {
   const [currentIndex, setCurrentIndex] = useState(initialIndex)
   const [showComments, setShowComments] = useState(true)
@@ -152,6 +154,18 @@ export default function PostDetailLightbox({
         >
           💬{unresolvedCount > 0 && <span className="font-bold">{unresolvedCount}</span>}
         </button>
+
+        {/* Edit this slide in the designer */}
+        {onEditSlide && !currentIsVideo && (
+          <button
+            onClick={(e) => { e.stopPropagation(); onEditSlide(currentIndex) }}
+            title="Edit this slide in the designer"
+            className="absolute top-4 right-[7.5rem] z-10 h-9 px-3 flex items-center justify-center gap-1
+              rounded-full bg-white/10 hover:bg-white/25 text-white text-sm transition-colors"
+          >
+            ✎ Edit
+          </button>
+        )}
 
         {/* Close */}
         <button

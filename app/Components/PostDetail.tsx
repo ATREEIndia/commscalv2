@@ -124,13 +124,15 @@ async function findRtdbItemRef(taskId: string, title?: string) {
 // Drive metadata) can be called at this component's own top level, not inside the
 // parent's .map() callback — hooks can't be called from a nested function.
 function MediaGridItem({
-  url, count, isSelected, onSelect, onLightbox, index,
+  url, count, isSelected, onSelect, onLightbox, onEdit, index,
 }: {
   url: string
   count: number
   isSelected: boolean
   onSelect: () => void
   onLightbox: () => void
+  /** Opens this slide in the designer; registered users only */
+  onEdit?: () => void
   index: number
 }) {
   const isVideo = useMediaType(url) === 'video'
@@ -199,6 +201,16 @@ function MediaGridItem({
             >
               View
             </button>
+            {onEdit && (
+              <button
+                onClick={(e) => { e.stopPropagation(); onEdit() }}
+                className="text-white text-[11px] font-medium px-2.5 py-1 rounded-lg
+                  bg-white/20 hover:bg-white/35 backdrop-blur-sm transition-colors"
+                title="Edit this slide in the designer"
+              >
+                Edit
+              </button>
+            )}
             <a
               href={getDriveDownloadUrl(url)}
               target="_blank"
@@ -639,6 +651,19 @@ export default function PostDetail({ postId, user, onClose }: Props) {
       setEditingDocUrl(false)
     } finally {
       setSaving(false)
+    }
+  }
+
+  // ── Designer ────────────────────────────────────────────────────────────────
+  // Opens /smcal/{id}/design (optionally on one slide) in a new tab. The design
+  // link becomes the post's source file if it doesn't have one yet.
+  const openDesigner = (slide?: number) => {
+    const path = `/smcal/${postId}/design${slide !== undefined ? `?slide=${slide}` : ''}`
+    window.open(path, '_blank')
+    if (!post.sourceFileUrl) {
+      updateDoc(doc(firestore, 'posts', postId), { sourceFileUrl: `${window.location.origin}/smcal/${postId}/design` })
+        .then(() => log('source_file_edit'))
+        .catch((err) => console.error('Saving design link failed:', err))
     }
   }
 
@@ -1510,6 +1535,15 @@ export default function PostDetail({ postId, user, onClose }: Props) {
               <h2  className="text-base font-bold text-gray-800">Images</h2>
             {isRegUser && 
             <Download onClick={finishPosting} size={15} className='active:scale-90 hover:text-blue-600 hover:font-black cursor-pointer'/>}
+            {isRegUser && (
+              <button
+                onClick={() => openDesigner()}
+                className="text-xs border border-purple-200 text-purple-700 bg-purple-50 px-2.5 py-1 rounded-lg hover:bg-purple-100"
+                title="Open the designer in a new tab"
+              >
+                🎨 Design post
+              </button>
+            )}
             </div>
             
             {editingImages ? (
@@ -1562,6 +1596,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
                     isSelected={selectedImg === i}
                     onSelect={() => setSelectedImg(selectedImg === i ? null : i)}
                     onLightbox={() => setLightboxIndex(i)}
+                    onEdit={isRegUser ? () => openDesigner(i) : undefined}
                   />
                 ))}
               </div>
@@ -1784,6 +1819,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
           isAssignee={isAssignee}
           creatorEmail={post.createdBy?.email}
           assigneeEmail={post.assignedTo}
+          onEditSlide={isRegUser ? (i) => openDesigner(i) : undefined}
           onClose={() => setLightboxIndex(null)}
         />
       )}

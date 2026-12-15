@@ -68,6 +68,7 @@ export type HistoryEventType =
   | 'image_added'
   | 'image_removed'
   | 'image_reordered'
+  | 'design_saved'
   | 'doc_url_edit'
   | 'source_file_edit'
   | 'schedule_changed'
