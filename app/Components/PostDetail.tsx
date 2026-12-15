@@ -1538,10 +1538,10 @@ export default function PostDetail({ postId, user, onClose }: Props) {
             {isRegUser && (
               <button
                 onClick={() => openDesigner()}
-                className="text-xs border border-purple-200 text-purple-700 bg-purple-50 px-2.5 py-1 rounded-lg hover:bg-purple-100"
+                className="text-xs border border-blue-200 cursor-pointer text-blue-700 bg-blue-50 px-2.5 py-1 rounded-lg hover:bg-blue-100"
                 title="Open the designer in a new tab"
               >
-                🎨 Design post
+                🎨 Design in CommSKetch
               </button>
             )}
             </div>
