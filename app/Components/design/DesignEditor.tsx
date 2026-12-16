@@ -2083,9 +2083,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                 </button>
               )}
 
-              {active instanceof FabricImage && c && (
-                <ImageAdjustPanel key={objectKey(active)} image={active} canvas={c} onChange={changed} />
-              )}
+              {/* {active instanceof FabricImage && c && (
+                // <ImageAdjustPanel key={objectKey(active)} image={active} canvas={c} onChange={changed} />
+              )} */}
 
               <div className="flex items-center gap-1 flex-wrap pt-1 border-t border-gray-100">
                 <button className={iconBtn} onClick={() => layer('top')} title="Bring to front"><ChevronsUp size={15} /></button>
