@@ -32,6 +32,9 @@ import {
 import CommentThread from '../CommentThread'
 import AssetsPanel from './AssetsPanel'
 import ColorInput from './ColorInput'
+// registers the PhotoAdjust filter, so saved adjustments load with their pages
+import './photoAdjust'
+import ImageAdjustPanel, { objectKey } from './ImageAdjustPanel'
 import TemplatesPanel from './TemplatesPanel'
 
 type DObj = FabricObject & { driveId?: string; isBackground?: boolean; layerName?: string }
@@ -2078,6 +2081,10 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                 <button onClick={addSelectedToAssets} className="text-[11px] text-blue-600 hover:underline">
                   + Add to asset library
                 </button>
+              )}
+
+              {active instanceof FabricImage && c && (
+                <ImageAdjustPanel key={objectKey(active)} image={active} canvas={c} onChange={changed} />
               )}
 
               <div className="flex items-center gap-1 flex-wrap pt-1 border-t border-gray-100">
