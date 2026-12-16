@@ -1524,22 +1524,41 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
       if (!silent) setBusy('Saving…')
       const replacedSlides: number[] = []
-      if (exported.size || !post.sourceFileUrl) {
+      let reordered = false
+      if (updateSlides || exported.size || !post.sourceFileUrl) {
         await runTransaction(firestore, async (tx) => {
           const ref = doc(firestore, 'posts', postId)
           const snap = await tx.get(ref)
           const data = snap.data() ?? {}
           const images = [...((data.images as string[] | undefined) ?? [])]
-          for (const p of list) {
-            const url = exported.get(p.id)
-            if (!url) continue
-            const i = p.imageUrl ? images.indexOf(p.imageUrl) : -1
-            if (i >= 0) images[i] = url
-            else images.push(url)
-            replacedSlides.push((i >= 0 ? i : images.length - 1) + 1)
+          replacedSlides.length = 0
+          reordered = false
+          if (updateSlides || exported.size) {
+            // The designer's slides take the positions they hold in the post, filled
+            // in page order, so the post follows the designer. Slides added outside
+            // the designer keep their places; new pages' slides go after the rest.
+            const used = new Set<number>()
+            const slots: number[] = []
+            const placed: { id: string; url: string; old: number }[] = []
+            for (const p of list) {
+              const old = p.imageUrl ? images.findIndex((u, k) => u === p.imageUrl && !used.has(k)) : -1
+              const url = exported.get(p.id) ?? (old >= 0 ? images[old] : undefined)
+              if (!url) continue
+              if (old >= 0) { used.add(old); slots.push(old) }
+              placed.push({ id: p.id, url, old })
+            }
+            slots.sort((a, b) => a - b)
+            let next = images.length
+            while (slots.length < placed.length) slots.push(next++)
+            placed.forEach(({ id, url, old }, j) => {
+              const at = slots[j]
+              images[at] = url
+              if (exported.has(id)) replacedSlides.push(at + 1)
+              else if (at !== old) reordered = true
+            })
           }
           const update: Record<string, unknown> = {}
-          if (exported.size) update.images = images
+          if (exported.size || reordered) update.images = images
           if (!data.sourceFileUrl) update.sourceFileUrl = designUrl(window.location.origin, postId)
           if (Object.keys(update).length) tx.update(ref, update)
         })
@@ -1585,9 +1604,12 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       }))
       setSaveState({ state: 'saved', at: new Date() })
 
-      if (replacedSlides.length) {
+      if (replacedSlides.length || reordered) {
         const actor = { uid: user.uid, name: user.displayName || 'User', photoURL: user.photoURL || '', email: user.email || '' }
-        const label = `slide${replacedSlides.length > 1 ? 's' : ''} ${replacedSlides.sort((a, b) => a - b).join(', ')}`
+        const parts: string[] = []
+        if (replacedSlides.length) parts.push(`slide${replacedSlides.length > 1 ? 's' : ''} ${replacedSlides.sort((a, b) => a - b).join(', ')}`)
+        if (reordered) parts.push('the slide order')
+        const label = parts.join(' and ')
         await addDoc(collection(firestore, 'posts', postId, 'history'), {
           type: 'design_saved', actor, timestamp: serverTimestamp(), after: label,
         })
