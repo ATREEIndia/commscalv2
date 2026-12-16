@@ -59,6 +59,9 @@ type PageState = {
 
 const HISTORY_LIMIT = 60
 const THUMB_W = 120
+const MIN_ZOOM = 0.05
+const MAX_ZOOM = 8
+const ZOOM_STEP = 1.25
 
 async function idToken(): Promise<string> {
   const u = auth.currentUser
@@ -232,8 +235,58 @@ function sideHandler(axis: 'x' | 'y', ctrlHandler: TransformActionHandler<Transf
     e.ctrlKey || e.metaKey ? ctrlHandler(e, t, x, y) : PROPORTIONAL[axis](e, t, x, y)
 }
 
+// ── Text boxes: Photoshop-style paragraph text ───────────────────────────────
+// Every handle changes the box's wrap width; the text re-flows but keeps its
+// font size. The box's top edge stays put (height follows the text). Holding
+// Ctrl (Cmd) scales the text instead; the scale is folded into fontSize on release.
+const changeTextWidth = wrapWithFireEvent('resizing', wrapWithFixedAnchor(controlsUtils.changeObjectWidth))
+// the drag keeps the opposite side fixed horizontally and the top edge fixed vertically
+const textWidth: TransformActionHandler<Transform> = (e, t, x, y) =>
+  changeTextWidth(e, { ...t, originY: 'top' } as Transform, x, y)
+
+function prepareText(o: Textbox) {
+  const c = o.controls
+  const make = (key: 'ml' | 'mr' | 'tl' | 'tr' | 'bl' | 'br') => {
+    const base = c[key]
+    if (!base) return
+    const scale = key === 'ml' || key === 'mr' ? PROPORTIONAL.x : base.actionHandler
+    c[key] = new Control({
+      ...base,
+      actionHandler: (e, t, x, y) => (e.ctrlKey || e.metaKey ? scale(e, t, x, y) : textWidth(e, t, x, y)),
+      actionName: 'resizing',
+      cursorStyleHandler: scaleCursorStyleHandler,
+    })
+  }
+  o.controls = { ...c }
+  make('ml'); make('mr'); make('tl'); make('tr'); make('bl'); make('br')
+  // height always follows the text, so the top/bottom handles have nothing to do
+  o.setControlsVisibility({ mt: false, mb: false })
+  // boxes saved by the older hug-the-text behaviour keep their width and wrap from now on
+  Object.assign(o, { autoWidth: false })
+}
+
+/** Folds a Ctrl-drag scale on a text box into its font size and wrap width. */
+function bakeTextScale(o: FabricObject | undefined) {
+  if (!(o instanceof Textbox)) return
+  const sx = o.scaleX ?? 1
+  const sy = o.scaleY ?? 1
+  if (sx === 1 && sy === 1) return
+  o.set({
+    fontSize: Math.max(1, Math.round((o.fontSize ?? 20) * sy * 10) / 10),
+    width: (o.width ?? 0) * sx,
+    scaleX: 1, scaleY: 1,
+  })
+  o.initDimensions()
+  o.setCoords()
+}
+
 function prepareObject(o: FabricObject) {
   if ((o as DObj & { _sideReady?: boolean })._sideReady) return
+  if (o instanceof Textbox) {
+    prepareText(o)
+    Object.assign(o, { _sideReady: true })
+    return
+  }
   const side = (key: 'ml' | 'mr' | 'mt' | 'mb', axis: 'x' | 'y') => {
     const base = o.controls[key]
     if (!base) return
@@ -251,14 +304,15 @@ function prepareObject(o: FabricObject) {
 }
 
 /**
- * Text boxes created in the designer hug their text (autoWidth): the box is as
- * wide as the longest line and grows or shrinks as the text changes. Setting a
- * wrap width by hand (Ctrl + side handle) switches this off for that box.
+ * Older text boxes may hug their text (autoWidth): the box is as wide as the
+ * longest line and grows or shrinks as the text changes. Resizing such a box by
+ * hand switches this off. New boxes have a fixed width and wrap (see prepareText).
+ * `force` fits the box to its text once, without turning autoWidth on.
  */
 type AutoText = Textbox & { autoWidth?: boolean }
-function fitTextWidth(tb: FabricObject) {
+function fitTextWidth(tb: FabricObject, force = false) {
   const t = tb as AutoText
-  if (!(tb instanceof Textbox) || !t.autoWidth) return
+  if (!(tb instanceof Textbox) || (!t.autoWidth && !force)) return
   // measure with no wrapping, then shrink the box to the longest line
   t.set({ width: 100000 })
   t.initDimensions()
@@ -301,6 +355,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const currentRef = useRef<string | null>(null)
   const zoomRef = useRef(1)
   const offsetRef = useRef({ x: 0, y: 0 })
+  const [zoomPct, setZoomPct] = useState(100)
+  // the view follows the work area's size until the user zooms or pans
+  const fittedRef = useRef(true)
   const suppressRef = useRef(false)
   const historyRef = useRef<{ stack: string[]; idx: number }>({ stack: [], idx: -1 })
   const deletedRef = useRef<string[]>([])
@@ -420,7 +477,42 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     rerender()
   }, [snapshot, markDirty])
 
-  const fit = useCallback(() => {
+  /** Sets the on-screen zoom and the page's top-left position in the work area. */
+  const setView = useCallback((z: number, x: number, y: number) => {
+    const c = canvasRef.current
+    if (!c) return
+    zoomRef.current = z
+    offsetRef.current = { x, y }
+    c.setViewportTransform([z, 0, 0, z, x, y])
+    c.requestRenderAll()
+    setZoomPct(Math.round(z * 100))
+  }, [])
+
+  /** Zooms keeping the work-area point (sx, sy) where it is. */
+  const zoomAt = useCallback((next: number, sx: number, sy: number) => {
+    const z = zoomRef.current
+    const nz = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, next))
+    if (nz === z) return
+    const { x, y } = offsetRef.current
+    fittedRef.current = false
+    setView(nz, sx - ((sx - x) * nz) / z, sy - ((sy - y) * nz) / z)
+  }, [setView])
+
+  const zoomBy = useCallback((factor: number) => {
+    const area = areaRef.current
+    if (area) zoomAt(zoomRef.current * factor, area.clientWidth / 2, area.clientHeight / 2)
+  }, [zoomAt])
+
+  const panBy = useCallback((dx: number, dy: number) => {
+    fittedRef.current = false
+    setView(zoomRef.current, offsetRef.current.x + dx, offsetRef.current.y + dy)
+  }, [setView])
+
+  /**
+   * Sizes the canvas to the work area. Unless keepView is set (the user has
+   * zoomed or panned), the page is fitted and centred.
+   */
+  const fit = useCallback((keepView = false) => {
     const c = canvasRef.current
     const area = areaRef.current
     const p = pagesRef.current.find((x) => x.id === currentRef.current)
@@ -429,19 +521,20 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     // past the page edge; the page sits in the middle and is clipped to its size.
     const W = area.clientWidth
     const H = area.clientHeight
-    const zoom = Math.min((W - 80) / p.width, (H - 80) / p.height, 1)
-    const z = zoom > 0 ? zoom : 0.1
-    zoomRef.current = z
-    offsetRef.current = { x: Math.round((W - p.width * z) / 2), y: Math.round((H - p.height * z) / 2) }
     c.setDimensions({ width: W, height: H })
-    c.setViewportTransform([z, 0, 0, z, offsetRef.current.x, offsetRef.current.y])
+    if (!keepView) {
+      const zoom = Math.min((W - 80) / p.width, (H - 80) / p.height, 1)
+      const z = zoom > 0 ? zoom : 0.1
+      fittedRef.current = true
+      setView(z, Math.round((W - p.width * z) / 2), Math.round((H - p.height * z) / 2))
+    }
     c.clipPath = new Rect({
       left: 0, top: 0, width: p.width, height: p.height,
       originX: 'left', originY: 'top', absolutePositioned: true,
     })
     c.getObjects().forEach(prepareObject)
     c.requestRenderAll()
-  }, [])
+  }, [setView])
 
   const thumbOf = useCallback((p: PageState) => {
     const c = canvasRef.current
@@ -506,6 +599,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     host.appendChild(el)
     const c = new Canvas(el, {
       preserveObjectStacking: true, backgroundColor: '#ffffff',
+      // draw selection handles after the page clip, so they show past the page edge
+      controlsAboveOverlay: true,
       // corner drags always keep proportions; Shift doesn't switch that off
       uniformScaling: true, uniScaleKey: null,
     })
@@ -524,6 +619,19 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       // so it can be positioned inside the frame
       const act = c.getActiveObjects()
       const a = act.length === 1 ? act[0] : undefined
+      // any other selected object shows its parts past the page edge faintly
+      if (a && !(a instanceof FabricImage && a.clipPath) && !(a as DObj).isBackground) {
+        const v = c.viewportTransform
+        ctx.save()
+        ctx.beginPath()
+        ctx.rect(0, 0, ctx.canvas.width, ctx.canvas.height)
+        ctx.rect(offsetRef.current.x, offsetRef.current.y, pg.width * z, pg.height * z)
+        ctx.clip('evenodd')
+        ctx.transform(v[0], v[1], v[2], v[3], v[4], v[5])
+        ctx.globalAlpha = 0.3
+        a.render(ctx)
+        ctx.restore()
+      }
       if (a instanceof FabricImage && a.clipPath) {
         const v = c.viewportTransform
         ctx.save()
@@ -559,9 +667,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     const onChange = () => changed()
     c.on('object:added', onChange)
     c.on('object:removed', onChange)
-    c.on('object:modified', onChange)
+    c.on('object:modified', (e) => { bakeTextScale(e.target); onChange() })
     c.on('text:changed', (e) => { fitTextWidth(e.target); c.requestRenderAll(); onChange() })
-    // a hand-set wrap width (Ctrl + side handle on text) stops auto-fitting
+    // a hand-set wrap width stops auto-fitting (older hug-the-text boxes)
     c.on('object:resizing', (e) => { if (e.target instanceof Textbox) Object.assign(e.target, { autoWidth: false }) })
     const onSelect = () => { updateFramePassThrough(c); rerender() }
     c.on('selection:created', onSelect)
@@ -586,7 +694,60 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       rerender()
     })
 
-    const ro = new ResizeObserver(() => fit())
+    // ── Zoom and pan ──
+    // Ctrl/Cmd + wheel (or trackpad pinch) zooms at the pointer; the wheel pans
+    // (Shift + wheel pans sideways); Space + drag pans.
+    c.on('mouse:wheel', ({ e }) => {
+      e.preventDefault()
+      e.stopPropagation()
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1
+      const dx = e.deltaX * unit
+      const dy = e.deltaY * unit
+      if (e.ctrlKey || e.metaKey) {
+        const r = c.upperCanvasEl.getBoundingClientRect()
+        zoomAt(zoomRef.current * Math.pow(0.998, dy), e.clientX - r.left, e.clientY - r.top)
+      } else if (e.shiftKey && !dx) panBy(-dy, 0)
+      else panBy(-dx, -dy)
+    })
+    let spaceDown = false
+    let panFrom: { x: number; y: number } | null = null
+    const setPanMode = (on: boolean) => {
+      spaceDown = on
+      c.skipTargetFind = on
+      c.selection = !on
+      c.defaultCursor = on ? 'grab' : 'default'
+      c.setCursor(c.defaultCursor)
+      if (!on) panFrom = null
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || isTypingTarget(e.target)) return
+      if ((c.getActiveObject() as { isEditing?: boolean } | undefined)?.isEditing) return
+      e.preventDefault() // no page scroll
+      if (!spaceDown) setPanMode(true)
+    }
+    const onKeyUp = (e: KeyboardEvent) => { if (e.code === 'Space' && spaceDown) setPanMode(false) }
+    const onBlur = () => { if (spaceDown) setPanMode(false) }
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    const pointOf = (e: TPointerEvent) => ('touches' in e ? e.touches[0] ?? e.changedTouches[0] : e)
+    c.on('mouse:down', ({ e }) => {
+      if (!spaceDown) return
+      const p = pointOf(e)
+      panFrom = { x: p.clientX, y: p.clientY }
+      c.setCursor('grabbing')
+    })
+    c.on('mouse:move', ({ e }) => {
+      if (!panFrom) return
+      const p = pointOf(e)
+      panBy(p.clientX - panFrom.x, p.clientY - panFrom.y)
+      panFrom = { x: p.clientX, y: p.clientY }
+      c.setCursor('grabbing')
+    })
+    c.on('mouse:up', () => { if (panFrom) { panFrom = null; c.setCursor(spaceDown ? 'grab' : 'default') } })
+
+    // a zoomed or panned view stays put when the work area resizes
+    const ro = new ResizeObserver(() => fit(!fittedRef.current))
     if (areaRef.current) ro.observe(areaRef.current)
 
     if (pendingOpen.current) {
@@ -596,6 +757,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     }
     return () => {
       ro.disconnect()
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
       c.dispose()
       canvasRef.current = null
       currentRef.current = null
@@ -628,15 +792,15 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
   const addText = (heading: boolean) => {
     if (!page) return
+    // paragraph text: a fixed-width box (80% of the page, centred) that the text wraps inside
     const tb = new Textbox(heading ? 'Heading' : 'Your text here', {
-      left: 0, top: page.height * (heading ? 0.1 : 0.3),
+      left: Math.round(page.width * 0.1), top: page.height * (heading ? 0.1 : 0.3),
+      width: Math.round(page.width * 0.8),
       originX: 'left', originY: 'top',
       fontSize: Math.round(page.width * (heading ? 0.08 : 0.04)),
       fontWeight: heading ? 'bold' : 'normal', fontFamily: 'Arial', fill: '#111827',
     })
-    Object.assign(tb, { autoWidth: true })
-    fitTextWidth(tb)
-    tb.set({ left: Math.round((page.width - (tb.width ?? 0)) / 2) }) // centred across the page
+    Object.assign(tb, { autoWidth: false })
     add(tb)
   }
 
@@ -1190,7 +1354,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     const id = currentRef.current
     if (!id) return
     setPages((ps) => ps.map((p) => (p.id === id ? { ...p, width: w, height: h, dirtySlide: true, dirtyDoc: true, rev: (p.rev ?? 0) + 1 } : p)))
-    requestAnimationFrame(fit)
+    requestAnimationFrame(() => fit())
   }
 
   const unlockBackground = () => {
@@ -1478,8 +1642,12 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       const cv = canvasRef.current
       if (!cv || isTypingTarget(e.target)) return
       const obj = cv.getActiveObject() as (FabricObject & { isEditing?: boolean }) | undefined
-      if (obj?.isEditing) return
       const mod = e.ctrlKey || e.metaKey
+      // zoom the design rather than the browser page
+      if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); zoomBy(ZOOM_STEP); return }
+      if (mod && (e.key === '-' || e.key === '_')) { e.preventDefault(); zoomBy(1 / ZOOM_STEP); return }
+      if (mod && e.key === '0') { e.preventDefault(); fit(); return }
+      if (obj?.isEditing) return
       if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo() }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo() }
       else if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicate() }
@@ -1764,7 +1932,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                     {!(text as AutoText).autoWidth && (
                       <button
                         className="ml-auto text-[10px] text-blue-600 hover:underline"
-                        onClick={() => { Object.assign(text, { autoWidth: true }); fitTextWidth(text); c?.requestRenderAll(); changed() }}
+                        onClick={() => { fitTextWidth(text, true); c?.requestRenderAll(); changed() }}
                         title="Shrink the box to the width of the text"
                       >
                         Fit box to text
@@ -1982,6 +2150,22 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         <main className="flex-1 flex flex-col min-w-0">
           <div ref={areaRef} className="flex-1 min-h-0 flex items-center justify-center overflow-hidden relative">
             <div ref={hostRef} className="absolute inset-0" />
+            {status === 'ready' && (
+              <div
+                className="absolute bottom-3 right-3 flex items-center gap-0.5 bg-white/95 border border-gray-200 rounded-lg shadow-sm px-1 py-0.5"
+                title="Ctrl + scroll to zoom · scroll or Space + drag to move around"
+              >
+                <button className={iconBtn} onClick={() => zoomBy(1 / ZOOM_STEP)} title="Zoom out (Ctrl −)"><Minus size={14} /></button>
+                <button
+                  className="w-12 text-xs tabular-nums text-gray-600 rounded-md py-1 hover:bg-gray-100"
+                  onClick={() => fit()}
+                  title="Fit page to screen (Ctrl 0)"
+                >
+                  {zoomPct}%
+                </button>
+                <button className={iconBtn} onClick={() => zoomBy(ZOOM_STEP)} title="Zoom in (Ctrl +)"><Plus size={14} /></button>
+              </div>
+            )}
             {status === 'loading' && (
               <p className="absolute text-sm text-gray-400 animate-pulse">Loading design…</p>
             )}
@@ -2070,7 +2254,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
             ) : (
               <p className="p-4 text-xs text-gray-400 leading-relaxed">
                 This page isn&apos;t a slide on the post yet. Click <strong>Save &amp; update slides</strong> to
-                add it; its comments will show here after that.
+                add it; its comments will show here after that .
               </p>
             )}
           </aside>
