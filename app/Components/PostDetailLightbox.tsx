@@ -160,7 +160,7 @@ export default function PostDetailLightbox({
           <button
             onClick={(e) => { e.stopPropagation(); onEditSlide(currentIndex) }}
             title="Edit this slide in the designer"
-            className="absolute top-4 right-[7.5rem] z-10 h-9 px-3 flex items-center justify-center gap-1
+            className="absolute hidden md:block top-4 right-[7.5rem] z-10 h-9 px-3 flex items-center justify-center gap-1
               rounded-full bg-white/10 hover:bg-white/25 text-white text-sm transition-colors"
           >
             ✎ Edit

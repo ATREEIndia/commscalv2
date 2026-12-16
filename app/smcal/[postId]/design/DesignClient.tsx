@@ -6,7 +6,7 @@ const DesignEditor = dynamic(() => import('../../../Components/design/DesignEdit
   ssr: false,
   loading: () => (
     <div className="fixed inset-0 z-50 bg-white flex items-center justify-center">
-      <p className="text-gray-400 text-sm animate-pulse">Loading designer…</p>
+      <p className="text-gray-400 text-sm animate-pulse">Loading CommsSKetch</p>
     </div>
   ),
 })

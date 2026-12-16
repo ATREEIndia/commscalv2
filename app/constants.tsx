@@ -263,6 +263,7 @@ export const platformlist = [
 
 export const mentionlist = [
   "Kamaljit S. Bawa",
+  "sree",
   "Atul Joshi",
   "Balaram",
   "Amita Baviskar",

@@ -204,7 +204,7 @@ function MediaGridItem({
             {onEdit && (
               <button
                 onClick={(e) => { e.stopPropagation(); onEdit() }}
-                className="text-white text-[11px] font-medium px-2.5 py-1 rounded-lg
+                className="hidden md:block text-white text-[11px] font-medium px-2.5 py-1 rounded-lg
                   bg-white/20 hover:bg-white/35 backdrop-blur-sm transition-colors"
                 title="Edit this slide in the designer"
               >

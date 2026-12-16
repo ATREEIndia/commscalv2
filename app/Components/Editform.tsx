@@ -1161,7 +1161,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                 {/* Only for items marked "Banner" on the newsletter page */}
                 {selectedEntry?.wtwBanner && (
                     <div className='w-full flex flex-col py-1 mt-4'>
-                        <label className='text-sm font-medium text-gray-600 px-2'>Banner image URL</label>
+                        <label className='text-sm font-medium text-gray-600 px-2'>Banner image URL_</label>
                         <p className='text-xs text-blue-700 px-2'>
                             Shown full width and uncropped in the newsletter, in place of the image above. Leave empty to use the image above.
                         </p>
