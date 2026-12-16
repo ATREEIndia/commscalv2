@@ -50,6 +50,10 @@ type PageState = {
   dirtySlide: boolean
   /** Changed since its page doc was last written */
   dirtyDoc: boolean
+  /** Bumped on every edit, so a save only clears flags for pages unchanged since it began */
+  rev?: number
+  /** Order last written to Firestore (undefined = never saved) */
+  savedOrder?: number
   thumb?: string
 }
 
@@ -122,7 +126,11 @@ async function renderThumb(width: number, height: number, json: CanvasJson, maxW
 }
 
 const isEmptyPage = (p: PageState) =>
-  !p.stored && !p.imageUrl && (p.json?.objects?.length ?? 0) === 0
+  !p.imageUrl && !!p.json && (p.json.objects?.length ?? 0) === 0
+
+const AUTOSAVE_MS = 4000
+const AUTOSAVE_RETRY_MS = 15000
+const AUTOSAVE_KEY = 'design.autosave'
 
 /** Canvas JSON without the editor-only page clip or temporary click-through. */
 function serialize(c: Canvas): CanvasJson {
@@ -302,7 +310,15 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   /** Image waiting for a replacement picked from the asset library */
   const [replaceTarget, setReplaceTarget] = useState<FabricImage | null>(null)
   /** Image import in progress: shown on the canvas (and on the asset tile) */
-  const [importing, setImporting] = useState<{ label: string; progress?: number; assetId?: string } | null>(null)
+  const [importing, setImporting] = useState<{
+    label: string; progress?: number; detail?: string; assetId?: string; templateId?: string
+  } | null>(null)
+  // ── Auto-save state ──
+  const [autoSave, setAutoSave] = useState(() => {
+    try { return localStorage.getItem(AUTOSAVE_KEY) !== 'off' } catch { return true }
+  })
+  const [saveState, setSaveState] = useState<{ state: 'idle' | 'saving' | 'saved' | 'error'; at?: Date }>({ state: 'idle' })
+  const saveChain = useRef<Promise<void>>(Promise.resolve())
   /** Page to open once the canvas exists */
   const pendingOpen = useRef<string | null>(null)
 
@@ -337,11 +353,12 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         ])
         if (!postSnap.exists()) throw new Error('Post not found.')
         const images = (postSnap.data().images as string[] | undefined) ?? []
-        const list: PageState[] = pageSnap.docs.map((d) => {
+        const list: PageState[] = pageSnap.docs.map((d, i) => {
           const data = d.data()
           return {
             id: d.id, width: data.width, height: data.height, json: null, stored: data.json ?? '',
             imageUrl: data.imageUrl ?? null, dirtySlide: false, dirtyDoc: false,
+            savedOrder: data.order === i ? i : undefined,
           }
         })
         let startId: string | undefined
@@ -387,7 +404,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const markDirty = useCallback(() => {
     const id = currentRef.current
     if (!id) return
-    setPages((ps) => ps.map((p) => (p.id === id ? { ...p, dirtySlide: true, dirtyDoc: true } : p)))
+    setPages((ps) => ps.map((p) => (p.id === id ? { ...p, dirtySlide: true, dirtyDoc: true, rev: (p.rev ?? 0) + 1 } : p)))
   }, [setPages])
 
   const changed = useCallback(() => {
@@ -771,21 +788,30 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
   /** Adds a template's pages after the current page (or replaces an empty design). */
   const applyTemplate = async (t: DesignTemplate) => {
-    if (!t.pages?.length) return
-    setBusy(`Adding "${t.name}"…`)
+    if (!t.pages?.length || importing) return
+    const n = t.pages.length
+    const label = `Importing template "${t.name}"`
+    const step = (i: number) => setImporting({
+      label, templateId: t.id, progress: i / n, detail: n > 1 ? `Page ${Math.min(i + 1, n)} of ${n}` : 'Loading images',
+    })
+    step(0)
     try {
       stashCurrent()
       const token = await idToken()
       const fresh: PageState[] = []
-      for (const tp of t.pages) {
+      for (const [i, tp] of t.pages.entries()) {
+        step(i)
         fresh.push({
           id: newPageId(postId), width: tp.width, height: tp.height,
           json: await fromStoredJson(tp.json, token), stored: '',
           imageUrl: null, dirtySlide: true, dirtyDoc: true,
         })
       }
+      setImporting({ label, templateId: t.id, progress: 1, detail: 'Placing pages' })
       const list = pagesRef.current
       const replaceEmpty = list.length === 1 && isEmptyPage(list[0])
+      // the empty page may already have been auto-saved: remove its saved copy too
+      if (replaceEmpty && (list[0].stored || list[0].savedOrder !== undefined)) deletedRef.current.push(list[0].id)
       setPages((ps) => {
         if (replaceEmpty) return fresh
         const i = ps.findIndex((x) => x.id === currentRef.current)
@@ -797,7 +823,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     } catch (e) {
       setNotice(e instanceof Error ? e.message : 'Could not use the template')
     } finally {
-      setBusy('')
+      setImporting(null)
     }
   }
 
@@ -1163,7 +1189,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const resize = (w: number, h: number) => {
     const id = currentRef.current
     if (!id) return
-    setPages((ps) => ps.map((p) => (p.id === id ? { ...p, width: w, height: h, dirtySlide: true, dirtyDoc: true } : p)))
+    setPages((ps) => ps.map((p) => (p.id === id ? { ...p, width: w, height: h, dirtySlide: true, dirtyDoc: true, rev: (p.rev ?? 0) + 1 } : p)))
     requestAnimationFrame(fit)
   }
 
@@ -1299,10 +1325,26 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   }
 
   // ── Save ────────────────────────────────────────────────────────────────────
-  const save = async (updateSlides: boolean) => {
+  /**
+   * Saves run one after another (auto-save and the buttons never overlap).
+   * silent = auto-save: draft only, no notices, shown in the top-bar status.
+   */
+  const save = (updateSlides: boolean, silent = false) => {
+    const run = saveChain.current.then(() => doSave(updateSlides, silent))
+    saveChain.current = run.catch(() => {})
+    return run
+  }
+
+  const doSave = async (updateSlides: boolean, silent: boolean) => {
     if (!post || !user) return
     stashCurrent()
-    setNotice('')
+    const before = pagesRef.current
+    const orderChanged = before.some((p, i) => p.savedOrder !== undefined && p.savedOrder !== i)
+    if (silent && !updateSlides && !before.some((p) => p.dirtyDoc) && !deletedRef.current.length && !orderChanged) return
+    // what each page looked like when this save began
+    const revAtStart = new Map(before.map((p) => [p.id, p.rev ?? 0]))
+    if (!silent) setNotice('')
+    setSaveState({ state: 'saving' })
     try {
       const list = pagesRef.current
       const toExport = updateSlides ? list.filter((p) => p.dirtySlide && p.json) : []
@@ -1316,7 +1358,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         exported.set(p.id, await uploadToPostFolder(file, postId, post.title))
       }
 
-      setBusy('Saving…')
+      if (!silent) setBusy('Saving…')
       const replacedSlides: number[] = []
       if (exported.size || !post.sourceFileUrl) {
         await runTransaction(firestore, async (tx) => {
@@ -1355,19 +1397,29 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       })
       // order may have shifted for pages that weren't otherwise touched
       list.forEach((p, i) => {
-        if (!storedById.has(p.id) && p.stored) {
+        if (!storedById.has(p.id) && p.stored && p.savedOrder !== i) {
           batch.set(doc(firestore, 'posts', postId, 'designPages', p.id), { order: i }, { merge: true })
         }
       })
-      for (const id of deletedRef.current) batch.delete(doc(firestore, 'posts', postId, 'designPages', id))
+      const deleting = [...deletedRef.current]
+      for (const id of deleting) batch.delete(doc(firestore, 'posts', postId, 'designPages', id))
       await batch.commit()
-      deletedRef.current = []
+      deletedRef.current = deletedRef.current.filter((id) => !deleting.includes(id))
 
+      const orderById = new Map(list.map((p, i) => [p.id, i]))
       setPages((ps) => ps.map((p) => {
         const url = exported.get(p.id)
         const stored = storedById.get(p.id) ?? p.stored
-        return { ...p, stored, dirtyDoc: false, ...(url ? { imageUrl: url, dirtySlide: false } : {}) }
+        // edited again while saving? keep it marked so the next save picks it up
+        const untouched = (p.rev ?? 0) === revAtStart.get(p.id)
+        const savedOrder = storedById.has(p.id) || p.stored ? orderById.get(p.id) : p.savedOrder
+        return {
+          ...p, stored, savedOrder,
+          dirtyDoc: untouched ? false : p.dirtyDoc,
+          ...(url ? { imageUrl: url, dirtySlide: untouched ? false : p.dirtySlide } : {}),
+        }
       }))
+      setSaveState({ state: 'saved', at: new Date() })
 
       if (replacedSlides.length) {
         const actor = { uid: user.uid, name: user.displayName || 'User', photoURL: user.photoURL || '', email: user.email || '' }
@@ -1382,15 +1434,42 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
           message: `${actor.name} updated ${label} of "${post.title}" in the designer`,
         })
         setNotice(`Saved. Updated ${label} on the post.`)
-      } else {
-        setNotice(updateSlides ? 'Saved. No slides needed updating.' : 'Draft saved.')
+      } else if (updateSlides) {
+        setNotice('Saved. No slides needed updating.')
       }
     } catch (e) {
       console.error('design save failed:', e)
-      setNotice(e instanceof Error ? e.message : 'Save failed')
+      setSaveState({ state: 'error' })
+      if (!silent) setNotice(e instanceof Error ? e.message : 'Save failed')
     } finally {
-      setBusy('')
+      if (!silent) setBusy('')
     }
+  }
+
+  // ── Auto-save: a draft save a few seconds after editing stops ───────────────
+  const saveRef = useRef(save)
+  saveRef.current = save
+  const hasUnsaved = pages.some((p) => p.dirtyDoc || (p.savedOrder !== undefined && p.savedOrder !== pages.indexOf(p)))
+    || deletedRef.current.length > 0
+
+  useEffect(() => {
+    if (!autoSave || status !== 'ready' || !hasUnsaved || importing) return
+    const t = setTimeout(() => { saveRef.current(false, true) }, AUTOSAVE_MS)
+    return () => clearTimeout(t)
+  }, [pages, autoSave, status, hasUnsaved, importing])
+
+  // retry after a failed auto-save (e.g. offline)
+  useEffect(() => {
+    if (!autoSave || saveState.state !== 'error') return
+    const t = setTimeout(() => { saveRef.current(false, true) }, AUTOSAVE_RETRY_MS)
+    return () => clearTimeout(t)
+  }, [autoSave, saveState])
+
+  const toggleAutoSave = () => {
+    setAutoSave((v) => {
+      try { localStorage.setItem(AUTOSAVE_KEY, v ? 'off' : 'on') } catch { /* private mode */ }
+      return !v
+    })
   }
 
   // ── Keyboard ────────────────────────────────────────────────────────────────
@@ -1507,6 +1586,11 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
             </div>
           )}
         </div>
+        <SaveStatus state={saveState} unsaved={hasUnsaved} autoSave={autoSave} />
+        <label className="flex items-center gap-1 text-[11px] text-gray-500 cursor-pointer select-none" title="Save the design as a draft automatically while you work">
+          <input type="checkbox" checked={autoSave} onChange={toggleAutoSave} className="accent-blue-600" />
+          Auto-save
+        </label>
         <button
           onClick={() => save(false)}
           disabled={!!busy}
@@ -1578,6 +1662,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
               pageCount={pages.length}
               onSave={saveTemplate}
               onUse={applyTemplate}
+              importingId={importing?.templateId}
               onError={showError}
             />
           )}
@@ -1910,7 +1995,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                       <div className="mt-2 h-1.5 rounded-full bg-gray-100 overflow-hidden">
                         <div className="h-full bg-blue-600 transition-[width] duration-150" style={{ width: `${Math.round(importing.progress * 100)}%` }} />
                       </div>
-                      <p className="mt-1 text-[11px] text-gray-500 tabular-nums">{Math.round(importing.progress * 100)}%</p>
+                      <p className="mt-1 text-[11px] text-gray-500 tabular-nums">{importing.detail ?? `${Math.round(importing.progress * 100)}%`}</p>
                     </>
                   ) : (
                     <p className="mt-1 text-[11px] text-gray-500">This may take a few seconds</p>
@@ -1993,6 +2078,31 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       </div>
     </div>
   )
+}
+
+/** Top-bar save indicator. */
+function SaveStatus({ state, unsaved, autoSave }: {
+  state: { state: 'idle' | 'saving' | 'saved' | 'error'; at?: Date }
+  unsaved: boolean
+  autoSave: boolean
+}) {
+  const base = 'flex items-center gap-1 text-[11px] whitespace-nowrap'
+  if (state.state === 'saving') {
+    return (
+      <span className={`${base} text-blue-600`}>
+        <span className="w-3 h-3 rounded-full border-2 border-blue-100 border-t-blue-600 animate-spin" /> Saving…
+      </span>
+    )
+  }
+  if (state.state === 'error') {
+    return <span className={`${base} text-red-600`} title="Will retry automatically">⚠ Save failed{autoSave ? ' — retrying' : ''}</span>
+  }
+  if (unsaved) return <span className={`${base} text-amber-600`}>● Unsaved changes</span>
+  if (state.state === 'saved' && state.at) {
+    const t = state.at.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
+    return <span className={`${base} text-green-600`} title={`Draft saved at ${t}`}>✓ Saved {t}</span>
+  }
+  return null
 }
 
 function Centered({ children }: { children: React.ReactNode }) {

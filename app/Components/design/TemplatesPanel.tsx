@@ -15,9 +15,11 @@ type Props = {
   onSave: (name: string, scope: 'page' | 'all') => Promise<void>
   onUse: (t: DesignTemplate) => void
   onError: (msg: string) => void
+  /** Template currently being imported (shows a spinner on its card) */
+  importingId?: string
 }
 
-export default function TemplatesPanel({ me, isAdmin, pageCount, onSave, onUse, onError }: Props) {
+export default function TemplatesPanel({ me, isAdmin, pageCount, onSave, onUse, onError, importingId }: Props) {
   const [templates, setTemplates] = useState<DesignTemplate[]>([])
   const [loaded, setLoaded] = useState(false)
   const [search, setSearch] = useState('')
@@ -136,7 +138,8 @@ export default function TemplatesPanel({ me, isAdmin, pageCount, onSave, onUse, 
               <div key={t.id} className="group relative">
                 <button
                   onClick={() => onUse(t)}
-                  className="w-full rounded-lg border border-gray-200 bg-gray-50 overflow-hidden hover:border-blue-400 flex items-center justify-center"
+                  disabled={!!importingId}
+                  className="relative w-full rounded-lg disabled:cursor-wait border border-gray-200 bg-gray-50 overflow-hidden hover:border-blue-400 flex items-center justify-center"
                   style={{ aspectRatio: first ? `${first.width} / ${first.height}` : '1 / 1', maxHeight: 220 }}
                   title={`Add pages from "${t.name}"`}
                 >
@@ -145,6 +148,12 @@ export default function TemplatesPanel({ me, isAdmin, pageCount, onSave, onUse, 
                     <img src={t.thumb} alt={t.name} className="w-full h-full object-contain" />
                   ) : (
                     <span className="text-[10px] text-gray-400">{t.name}</span>
+                  )}
+                  {importingId === t.id && (
+                    <span className="absolute inset-0 bg-white/75 flex flex-col items-center justify-center gap-1">
+                      <span className="w-7 h-7 rounded-full border-[3px] border-blue-100 border-t-blue-600 animate-spin" />
+                      <span className="text-[11px] font-medium text-blue-700">Importing…</span>
+                    </span>
                   )}
                 </button>
                 <div className="flex items-baseline gap-1 mt-0.5">
