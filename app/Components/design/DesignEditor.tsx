@@ -569,7 +569,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     if (!page) return
     try {
       if (!page.json) {
-        setBusy('Loading page…')
+        setBusy('Loading page…Please wait.')
         const json = await fromStoredJson(page.stored, await idToken())
         setPages((ps) => ps.map((p) => (p.id === id ? { ...p, json } : p)))
         page = { ...page, json }
@@ -2217,6 +2217,13 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
               </div>
             )}
           </div>
+           {(busy) && (
+        <div className={`px-4 py-1.5 text-xs flex items-center gap-3 flex-shrink-0
+          ${busy ? 'bg-blue-50 text-blue-700' : 'bg-amber-50 text-amber-800'}`}>
+          <span>{busy || notice}</span>
+          {!busy && <button onClick={() => setNotice('')} className="ml-auto text-amber-600 hover:text-amber-900">Dismiss</button>}
+        </div>
+      )}
 
           <div className="h-32 bg-white border-t border-gray-200 flex items-center gap-3 px-4 overflow-x-auto flex-shrink-0">
             {pages.map((p, i) => {
