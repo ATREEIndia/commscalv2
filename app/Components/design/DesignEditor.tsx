@@ -5,7 +5,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
 import {
-  ActiveSelection, Canvas, Circle, Control, Ellipse, FabricImage, FabricObject, Line, Rect, StaticCanvas, Textbox,
+  ActiveSelection, Canvas, Circle, Control, Ellipse, FabricImage, FabricObject, Gradient, Line, Rect, StaticCanvas, Textbox,
   controlsUtils, util,
 } from 'fabric'
 import type { TPointerEvent, Transform, TransformActionHandler } from 'fabric'
@@ -15,7 +15,7 @@ import {
 } from 'firebase/firestore'
 import {
   AlignCenter, AlignLeft, AlignRight, ArrowDown, ArrowUp, Bold, ChevronLeft, Circle as CircleIcon,
-  Copy, Image as ImageIcon, Italic, MessageSquare, Minus, Plus, Redo2, Square, Trash2, Type,
+  Blend, Copy, Image as ImageIcon, Italic, MessageSquare, Minus, Plus, Redo2, Square, Trash2, Type,
   Underline, Undo2, ChevronsUp, ChevronsDown,
   AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal,
   AlignEndHorizontal, AlignHorizontalSpaceAround, AlignVerticalSpaceAround, Eye, EyeOff, Lock, Unlock, GripVertical, Layers,
@@ -32,6 +32,7 @@ import {
 import CommentThread from '../CommentThread'
 import AssetsPanel from './AssetsPanel'
 import ColorInput from './ColorInput'
+import GradientInput, { DEFAULT_GRADIENT, makeGradient, readGradient, type GradientSpec } from './GradientInput'
 // registers the PhotoAdjust filter, so saved adjustments load with their pages
 import './photoAdjust'
 import ImageAdjustPanel, { objectKey } from './ImageAdjustPanel'
@@ -817,6 +818,12 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     originX: 'left', originY: 'top', fill: '#f59e0b',
   }))
 
+  /** A full-page box filled with a two-colour gradient. */
+  const addGradient = () => page && add(new Rect({
+    left: 0, top: 0, width: page.width, height: page.height,
+    originX: 'left', originY: 'top', fill: makeGradient(DEFAULT_GRADIENT), strokeWidth: 0,
+  }))
+
   const addLine = () => page && add(new Line(
     [page.width * 0.2, page.height * 0.5, page.width * 0.8, page.height * 0.5],
     { stroke: '#111827', strokeWidth: Math.max(4, Math.round(page.width / 150)) },
@@ -1024,6 +1031,14 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     changed()
   }
 
+  /** Gives every selected object its own gradient fill (each needs its own instance). */
+  const setGradient = (spec: GradientSpec) => {
+    if (!c) return
+    c.getActiveObjects().forEach((o) => o.set({ fill: makeGradient(spec) }))
+    c.requestRenderAll()
+    changed()
+  }
+
   // ── Align & distribute ──────────────────────────────────────────────────────
   // One item: relative to the page. Several: relative to the selection's
   // outer edges, or to the page when "Page" is chosen.
@@ -1116,7 +1131,10 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     delete (img as Linkable).clipFrame
     if (frame) {
       const f = frame as Linkable
-      frame.set({ fill: (f.frameFill as string) || '#3b82f6', opacity: 0.5 })
+      frame.set({
+        fill: typeof f.frameFill === 'string' || f.frameFill instanceof Gradient ? f.frameFill : '#3b82f6',
+        opacity: 0.5,
+      })
       if (f._tempNoEvent) { f._tempNoEvent = false; frame.evented = true }
       delete f.frameFor
       delete f.frameFill
@@ -1870,6 +1888,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
               <button className={toolBtn} onClick={addRect}><Square size={16} />Box</button>
               <button className={toolBtn} onClick={addCircle}><CircleIcon size={16} />Circle</button>
               <button className={toolBtn} onClick={addLine}><Minus size={16} />Line</button>
+              {/* <button className={toolBtn} onClick={addGradient}><Blend size={16} />Gradient</button> */}
             </div>
             <input
               ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
@@ -1969,8 +1988,36 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
               {!(active instanceof FabricImage) && !(active instanceof Line) && !isFrame(active) && (
                 <div className="space-y-1 text-xs text-gray-600">
-                  <span>{isText ? 'Text colour' : 'Fill'}</span>
-                  <ColorInput label={isText ? 'Text colour' : 'Fill'} value={active.fill} onChange={(v) => setProp('fill', v)} />
+                  {(() => {
+                    const grad = readGradient(active.fill)
+                    return (<>
+                      <div className="flex items-center justify-between">
+                        <span>{isText ? 'Text colour' : 'Fill'}</span>
+                        {!isText && (
+                          <div className="flex rounded-md bg-gray-100 p-0.5 text-[10px]">
+                            <button
+                              onClick={() => grad && setProp('fill', grad.from)}
+                              className={`px-1.5 py-0.5 rounded ${!grad ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+                            >
+                              Solid
+                            </button>
+                            <button
+                              onClick={() => !grad && setGradient({
+                                ...DEFAULT_GRADIENT,
+                                from: typeof active.fill === 'string' && active.fill ? active.fill : DEFAULT_GRADIENT.from,
+                              })}
+                              className={`px-1.5 py-0.5 rounded ${grad ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+                            >
+                              Gradient
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      {grad && !isText
+                        ? <GradientInput value={grad} onChange={setGradient} />
+                        : <ColorInput label={isText ? 'Text colour' : 'Fill'} value={active.fill} onChange={(v) => setProp('fill', v)} />}
+                    </>)
+                  })()}
                 </div>
               )}
               {!isText && !(active instanceof FabricImage) && (
