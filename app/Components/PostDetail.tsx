@@ -204,7 +204,7 @@ function MediaGridItem({
             {onEdit && (
               <button
                 onClick={(e) => { e.stopPropagation(); onEdit() }}
-                className="text-white text-[11px] font-medium px-2.5 py-1 rounded-lg
+                className="hidden md:block text-white text-[11px] font-medium px-2.5 py-1 rounded-lg
                   bg-white/20 hover:bg-white/35 backdrop-blur-sm transition-colors"
                 title="Edit this slide in the designer"
               >
@@ -366,6 +366,22 @@ export default function PostDetail({ postId, user, onClose }: Props) {
     )
     return () => unsub()
   }, [postId])
+
+  // Slides made in the built-in designer: each design page records the slide
+  // image it last exported, so only those slides get an Edit option.
+  const [designedSlides, setDesignedSlides] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    if (!isRegUser) return
+    const unsub = onSnapshot(
+      collection(firestore, 'posts', postId, 'designPages'),
+      (snap) => setDesignedSlides(new Set(
+        snap.docs.map((d) => d.data().imageUrl as string | undefined).filter((u): u is string => !!u)
+      )),
+      (err) => console.error('designPages listener:', err)
+    )
+    return () => unsub()
+  }, [postId, isRegUser])
+  const canEditSlide = (url: string | undefined) => isRegUser && !!url && designedSlides.has(url)
 
   useEffect(() => {
     const unsub = onSnapshot(
@@ -1596,7 +1612,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
                     isSelected={selectedImg === i}
                     onSelect={() => setSelectedImg(selectedImg === i ? null : i)}
                     onLightbox={() => setLightboxIndex(i)}
-                    onEdit={isRegUser ? () => openDesigner(i) : undefined}
+                    onEdit={canEditSlide(url) ? () => openDesigner(i) : undefined}
                   />
                 ))}
               </div>
@@ -1820,6 +1836,7 @@ export default function PostDetail({ postId, user, onClose }: Props) {
           creatorEmail={post.createdBy?.email}
           assigneeEmail={post.assignedTo}
           onEditSlide={isRegUser ? (i) => openDesigner(i) : undefined}
+          canEditSlide={(i) => canEditSlide(post.images?.[i])}
           onClose={() => setLightboxIndex(null)}
         />
       )}
