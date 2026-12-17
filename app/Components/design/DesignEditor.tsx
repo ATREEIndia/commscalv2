@@ -2,10 +2,10 @@
 // Post designer built on fabric.js. Route: /smcal/[postId]/design[?slide=N]
 // See lib/design.ts for how pages are stored and how slides are linked.
 
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
 import Link from 'next/link'
 import {
-  ActiveSelection, Canvas, Circle, Control, Ellipse, FabricImage, FabricObject, Gradient, Line, Rect, StaticCanvas, Textbox,
+  ActiveSelection, Canvas, Circle, Control, Ellipse, FabricImage, FabricObject, Gradient, Line, Point, Rect, StaticCanvas, Textbox,
   controlsUtils, util,
 } from 'fabric'
 import type { TPointerEvent, Transform, TransformActionHandler } from 'fabric'
@@ -19,6 +19,7 @@ import {
   Underline, Undo2, ChevronsUp, ChevronsDown,
   AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal,
   AlignEndHorizontal, AlignHorizontalSpaceAround, AlignVerticalSpaceAround, Eye, EyeOff, Lock, Unlock, GripVertical, Layers,
+  Crop, SlidersHorizontal, Palette, Move, RefreshCw, Shapes, Check, X, Droplet, PenLine, ALargeSmall, RotateCw,
 } from 'lucide-react'
 import { auth, firestore } from '../../firebase/firebase'
 import { UserMyAppContext } from '../../Context/MyAppContext'
@@ -201,6 +202,89 @@ function updateFramePassThrough(c: Canvas) {
   }
 }
 
+// ── Crop ─────────────────────────────────────────────────────────────────────
+// While cropping, a temporary box (never saved: excludeFromExport) sits over the
+// image with the image's rotation and scale, so its own units match the image's.
+// All maths happens in the image's local space (origin at its centre), where the
+// whole picture spans fullBounds() and the visible part is width × height.
+type CropBox = Rect & { _cropBox?: boolean; _sideReady?: boolean }
+type Region = { cx: number; cy: number; w: number; h: number }
+
+const CROP_RATIOS: { key: string; label: string; ratio?: number }[] = [
+  { key: 'free', label: 'Free' },
+  { key: 'original', label: 'Original' },
+  { key: 'page', label: 'Page' },
+  { key: '1:1', label: '1:1', ratio: 1 },
+  { key: '4:5', label: '4:5', ratio: 4 / 5 },
+  { key: '3:4', label: '3:4', ratio: 3 / 4 },
+  { key: '2:3', label: '2:3', ratio: 2 / 3 },
+  { key: '3:2', label: '3:2', ratio: 3 / 2 },
+  { key: '16:9', label: '16:9', ratio: 16 / 9 },
+  { key: '9:16', label: '9:16', ratio: 9 / 16 },
+]
+
+/** The whole picture's bounds in the image's local coordinates. */
+function fullBounds(img: FabricImage) {
+  const el = img.getElement() as HTMLImageElement | HTMLCanvasElement
+  const f = img as unknown as { _filterScalingX?: number; _filterScalingY?: number }
+  const ew = (el as HTMLImageElement).naturalWidth || el.width
+  const eh = (el as HTMLImageElement).naturalHeight || el.height
+  const w = ew / (f._filterScalingX || 1)
+  const h = eh / (f._filterScalingY || 1)
+  const x0 = -img.width / 2 - Math.max(0, img.cropX || 0)
+  const y0 = -img.height / 2 - Math.max(0, img.cropY || 0)
+  return { x0, y0, x1: x0 + w, y1: y0 + h, w, h }
+}
+
+/** The crop box as a region of the image's local space. */
+function cropRegion(img: FabricImage, box: Rect): Region {
+  const q = box.getCenterPoint().transform(util.invertTransform(img.calcTransformMatrix()))
+  return {
+    cx: q.x, cy: q.y,
+    w: (box.width * box.scaleX) / img.scaleX,
+    h: (box.height * box.scaleY) / img.scaleY,
+  }
+}
+
+/** Puts the crop box over a local region, kept inside the picture. */
+function placeCropBox(img: FabricImage, box: Rect, r: Region, keepRatio: boolean, resetSize = false) {
+  const b = fullBounds(img)
+  let { w, h } = r
+  if (keepRatio) {
+    const k = Math.min(1, b.w / w, b.h / h)
+    w *= k; h *= k
+  } else {
+    w = Math.min(w, b.w); h = Math.min(h, b.h)
+  }
+  w = Math.max(w, 4); h = Math.max(h, 4)
+  const cx = Math.min(Math.max(r.cx, b.x0 + w / 2), b.x1 - w / 2)
+  const cy = Math.min(Math.max(r.cy, b.y0 + h / 2), b.y1 - h / 2)
+  if (resetSize) box.set({ width: w, height: h })
+  box.set({
+    scaleX: (w * img.scaleX) / box.width, scaleY: (h * img.scaleY) / box.height,
+    angle: img.angle ?? 0, flipX: img.flipX, flipY: img.flipY,
+  })
+  box.setPositionByOrigin(new Point(cx, cy).transform(img.calcTransformMatrix()), 'center', 'center')
+  box.setCoords()
+}
+
+/** Makes the image show only the crop box's region. */
+function applyCropBox(img: FabricImage, box: Rect) {
+  const r = cropRegion(img, box)
+  const b = fullBounds(img)
+  const center = new Point(r.cx, r.cy).transform(img.calcTransformMatrix())
+  img.set({
+    cropX: Math.max(0, r.cx - r.w / 2 - b.x0),
+    cropY: Math.max(0, r.cy - r.h / 2 - b.y0),
+    width: r.w, height: r.h, dirty: true,
+  })
+  img.setPositionByOrigin(center, 'center', 'center')
+  img.setCoords()
+}
+
+/** An angle as shown to people: 0–359.9°, to one decimal. */
+const normAngle = (a: number) => Math.round((((a % 360) + 360) % 360) * 10) / 10 % 360
+
 // ── Side handles: proportional by default, stretch with Ctrl ─────────────────
 // Dragging a side handle (left/right/top/bottom middle point) resizes the object
 // keeping its aspect ratio. Holding Ctrl (Cmd on Mac) uses the handle's own
@@ -349,6 +433,17 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const [customSize, setCustomSize] = useState<{ w: string; h: string } | null>(null)
   const [renaming, setRenaming] = useState<{ obj: FabricObject; value: string } | null>(null)
   const dragLayer = useRef<FabricObject | null>(null)
+  /** Open tab of the toolbar above the canvas */
+  const [ctxTab, setCtxTab] = useState<string | null>(null)
+  const toolbarRef = useRef<HTMLDivElement>(null)
+  /** Image being cropped and its temporary crop box */
+  const cropRef = useRef<{ img: FabricImage; box: CropBox; ratio: string } | null>(null)
+  const [cropRatio, setCropRatio] = useState<string | null>(null)
+  /** Ends crop mode (set each render, so canvas handlers see the latest closure) */
+  const endCropRef = useRef<(apply: boolean, reselect?: boolean) => void>(() => {})
+  const startCropRef = useRef<(img: FabricImage) => void>(() => {})
+  /** Object being rotated by its handle, and the pointer (screen px) for the angle badge */
+  const rotatingRef = useRef<{ obj: FabricObject; x: number; y: number } | null>(null)
   const [, setTick] = useState(0)
   const rerender = () => setTick((t) => t + 1)
 
@@ -561,9 +656,24 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     setPages((ps) => ps.map((p) => (p.id === id ? { ...p, json, thumb: thumbOf(p) ?? p.thumb } : p)))
   }, [setPages, thumbOf])
 
+  /** Leaves crop mode without changing the image. */
+  const dropCrop = useCallback(() => {
+    const c = canvasRef.current
+    const cr = cropRef.current
+    if (!cr) return
+    cropRef.current = null
+    setCropRatio(null)
+    if (!c) return
+    c.uniformScaling = true
+    suppressRef.current = true
+    c.remove(cr.box)
+    suppressRef.current = false
+  }, [])
+
   const openPage = useCallback(async (id: string, { stash = true } = {}) => {
     const c = canvasRef.current
     if (!c || id === currentRef.current) return
+    dropCrop()
     if (stash) stashCurrent()
     const seq = ++openSeq.current
     let page = pagesRef.current.find((p) => p.id === id)
@@ -592,7 +702,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     } finally {
       setBusy('')
     }
-  }, [fit, resetHistory, setPages, stashCurrent])
+  }, [fit, resetHistory, setPages, stashCurrent, dropCrop])
 
   // ── Create the fabric canvas ────────────────────────────────────────────────
   useEffect(() => {
@@ -619,6 +729,45 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       ctx.strokeRect(offsetRef.current.x - 0.5, offsetRef.current.y - 0.5, pg.width * z + 1, pg.height * z + 1)
       ctx.restore()
 
+      // crop mode: the whole picture, dimmed outside the crop box, with a rule-of-thirds grid
+      const cr = cropRef.current
+      if (cr) {
+        const { img, box } = cr
+        const v = c.viewportTransform
+        const m = img.calcTransformMatrix()
+        const b = fullBounds(img)
+        const r = cropRegion(img, box)
+        const px = 1 / (z * Math.max(Math.hypot(m[0], m[1]), 0.0001)) // one screen pixel
+        ctx.save()
+        ctx.transform(v[0], v[1], v[2], v[3], v[4], v[5])
+        ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5])
+        ctx.globalAlpha = img.opacity ?? 1
+        ctx.drawImage(img.getElement(), b.x0, b.y0, b.w, b.h)
+        ctx.globalAlpha = 1
+        const x = r.cx - r.w / 2
+        const y = r.cy - r.h / 2
+        ctx.beginPath()
+        ctx.rect(b.x0, b.y0, b.w, b.h)
+        ctx.rect(x, y, r.w, r.h)
+        ctx.fillStyle = 'rgba(17,24,39,0.6)'
+        ctx.fill('evenodd')
+        ctx.strokeStyle = 'rgba(255,255,255,0.6)'
+        ctx.lineWidth = px
+        ctx.beginPath()
+        for (const t of [1 / 3, 2 / 3]) {
+          ctx.moveTo(x + r.w * t, y); ctx.lineTo(x + r.w * t, y + r.h)
+          ctx.moveTo(x, y + r.h * t); ctx.lineTo(x + r.w, y + r.h * t)
+        }
+        ctx.stroke()
+        ctx.strokeStyle = '#ffffff'
+        ctx.lineWidth = 2 * px
+        ctx.strokeRect(x, y, r.w, r.h)
+        ctx.restore()
+        // the overlay covered the handles: draw them again on top
+        c.drawControls(ctx)
+        return
+      }
+
       // a selected clipped image shows its hidden parts faintly, and its frame's outline,
       // so it can be positioned inside the frame
       const act = c.getActiveObjects()
@@ -644,7 +793,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         const m = a.calcTransformMatrix()
         ctx.transform(m[0], m[1], m[2], m[3], m[4], m[5])
         ctx.globalAlpha = 0.3
-        ctx.drawImage(a.getElement(), -a.width / 2, -a.height / 2, a.width, a.height)
+        const fb = fullBounds(a)
+        ctx.drawImage(a.getElement(), fb.x0, fb.y0, fb.w, fb.h)
         ctx.restore()
         const frame = frameOfImage(c, a)
         if (frame) {
@@ -666,6 +816,25 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         }
         ctx.restore()
       }
+
+      // while rotating, the angle shows in a badge under the pointer
+      const rot = rotatingRef.current
+      if (rot) {
+        const deg = `${normAngle(rot.obj.angle ?? 0)}°`
+        ctx.save()
+        ctx.font = '600 12px system-ui, sans-serif'
+        const tw = ctx.measureText(deg).width
+        const x = rot.x + 16
+        const y = rot.y + 16
+        ctx.fillStyle = 'rgba(17,24,39,0.85)'
+        ctx.beginPath()
+        ctx.roundRect(x, y, tw + 14, 22, 6)
+        ctx.fill()
+        ctx.fillStyle = '#ffffff'
+        ctx.textBaseline = 'middle'
+        ctx.fillText(deg, x + 7, y + 11)
+        ctx.restore()
+      }
     })
     canvasRef.current = c
     const onChange = () => changed()
@@ -675,21 +844,56 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     c.on('text:changed', (e) => { fitTextWidth(e.target); c.requestRenderAll(); onChange() })
     // a hand-set wrap width stops auto-fitting (older hug-the-text boxes)
     c.on('object:resizing', (e) => { if (e.target instanceof Textbox) Object.assign(e.target, { autoWidth: false }) })
-    const onSelect = () => { updateFramePassThrough(c); rerender() }
+    const onSelect = () => {
+      // selecting anything other than the crop box finishes the crop
+      const cr = cropRef.current
+      if (cr && c.getActiveObject() !== cr.box) endCropRef.current(true, false)
+      updateFramePassThrough(c)
+      rerender()
+    }
     c.on('selection:created', onSelect)
     c.on('selection:updated', onSelect)
     c.on('selection:cleared', onSelect)
+    // the crop box stays inside the picture
+    const keepCropInside = (e: { target: FabricObject }) => {
+      const cr = cropRef.current
+      if (!cr || e.target !== cr.box) return
+      placeCropBox(cr.img, cr.box, cropRegion(cr.img, cr.box), cr.ratio !== 'free')
+    }
+    c.on('object:moving', keepCropInside)
+    c.on('object:scaling', keepCropInside)
     // keep crops following their frames live while dragging
     const live = () => syncAllClips(c)
     c.on('object:moving', live)
     c.on('object:scaling', live)
     c.on('object:rotating', live)
+    c.on('object:rotating', (e) => {
+      // Shift snaps to 15° steps
+      if (e.e.shiftKey) {
+        e.target.rotate(Math.round((e.target.angle ?? 0) / 15) * 15)
+        e.target.setCoords()
+        syncAllClips(c)
+      }
+      const p = c.getViewportPoint(e.e)
+      rotatingRef.current = { obj: e.target, x: p.x, y: p.y }
+    })
+    c.on('mouse:up', () => {
+      if (!rotatingRef.current) return
+      rotatingRef.current = null
+      c.requestRenderAll()
+    })
     c.on('object:skewing', live)
     c.on('object:resizing', live)
     // double-click a frame to adjust its image; double-click the image to go back to the frame
     c.on('mouse:dblclick', (e) => {
       const t = e.target
       if (!t) return
+      // double-click the crop box to apply it; a plain image to start cropping
+      if (cropRef.current?.box === t) { endCropRef.current(true); return }
+      if (t instanceof FabricImage && !(t as Linkable).clipFrame && !(t as DObj).isBackground) {
+        startCropRef.current(t)
+        return
+      }
       const other = isFrame(t) ? imageOfFrame(c, t) : (t as Linkable).clipFrame ? frameOfImage(c, t) : undefined
       if (!other) return
       c.setActiveObject(other)
@@ -1039,6 +1243,17 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     changed()
   }
 
+  /** Rotates the selection (several items turn together) around its centre. */
+  const setAngle = (deg: number) => {
+    const o = c?.getActiveObject()
+    if (!c || !o || !isFinite(deg)) return
+    o.rotate(((deg % 360) + 360) % 360)
+    o.setCoords()
+    c.requestRenderAll()
+    changed()
+    rerender()
+  }
+
   // ── Align & distribute ──────────────────────────────────────────────────────
   // One item: relative to the page. Several: relative to the selection's
   // outer edges, or to the page when "Page" is chosen.
@@ -1233,6 +1448,84 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     changed()
   }
 
+  // ── Crop ────────────────────────────────────────────────────────────────────
+  const startCrop = (img: FabricImage) => {
+    if (!c || cropRef.current) return
+    c.discardActiveObject()
+    const r: Region = { cx: 0, cy: 0, w: img.width, h: img.height } // the part showing now
+    const box = new Rect({
+      width: r.w, height: r.h, originX: 'center', originY: 'center',
+      fill: 'rgba(0,0,0,0)', strokeWidth: 0, lockRotation: true, lockSkewingX: true, lockSkewingY: true,
+      borderColor: '#ffffff', cornerColor: '#ffffff', cornerStrokeColor: '#7c3aed',
+      transparentCorners: false, cornerSize: 12, excludeFromExport: true,
+    }) as CropBox
+    box._cropBox = true
+    box._sideReady = true // keep the plain stretch handles (see prepareObject)
+    box.setControlsVisibility({ mtr: false })
+    placeCropBox(img, box, r, false, true)
+    cropRef.current = { img, box, ratio: 'free' }
+    setCropRatio('free')
+    setCtxTab(null)
+    c.uniformScaling = false
+    suppressRef.current = true
+    c.add(box)
+    suppressRef.current = false
+    c.setActiveObject(box)
+    c.requestRenderAll()
+    rerender()
+  }
+  startCropRef.current = startCrop
+
+  const endCrop = (apply: boolean, reselect = true) => {
+    const cr = cropRef.current
+    if (!c || !cr) return
+    if (apply) applyCropBox(cr.img, cr.box)
+    dropCrop()
+    if (reselect && c.getObjects().includes(cr.img)) c.setActiveObject(cr.img)
+    updateFramePassThrough(c)
+    c.requestRenderAll()
+    if (apply) changed()
+    rerender()
+  }
+  endCropRef.current = endCrop
+
+  const chooseCropRatio = (key: string) => {
+    const cr = cropRef.current
+    if (!c || !cr || !page) return
+    const { img, box } = cr
+    cr.ratio = key
+    setCropRatio(key)
+    const free = key === 'free'
+    c.uniformScaling = !free
+    // fixed shapes resize from the corners only
+    box.setControlsVisibility({ ml: free, mr: free, mt: free, mb: free, mtr: false })
+    if (!free) {
+      const b = fullBounds(img)
+      const target = key === 'original' ? b.w / b.h
+        : key === 'page' ? page.width / page.height
+        : CROP_RATIOS.find((x) => x.key === key)?.ratio ?? 1
+      // the largest box of that shape the picture holds, around the current crop
+      const a = (target * img.scaleY) / img.scaleX
+      const w = Math.min(b.w, b.h * a)
+      const cur = cropRegion(img, box)
+      placeCropBox(img, box, { cx: cur.cx, cy: cur.cy, w, h: w / a }, true, true)
+    }
+    c.requestRenderAll()
+  }
+
+  /** Crop box back to the whole picture. */
+  const resetCrop = () => {
+    const cr = cropRef.current
+    if (!c || !cr) return
+    const b = fullBounds(cr.img)
+    cr.ratio = 'free'
+    setCropRatio('free')
+    c.uniformScaling = false
+    cr.box.setControlsVisibility({ ml: true, mr: true, mt: true, mb: true, mtr: false })
+    placeCropBox(cr.img, cr.box, { cx: (b.x0 + b.x1) / 2, cy: (b.y0 + b.y1) / 2, w: b.w, h: b.h }, false, true)
+    c.requestRenderAll()
+  }
+
   /** Selects the image and its frame together, to move them as one. */
   const selectWithPartner = () => {
     if (!c || !active) return
@@ -1333,6 +1626,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
   const restore = async (s: string) => {
     if (!c) return
+    dropCrop()
     suppressRef.current = true
     c.discardActiveObject()
     await c.loadFromJSON(JSON.parse(s))
@@ -1413,9 +1707,20 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       : o instanceof Line ? <Minus size={12} />
       : <Square size={12} />
 
-  const selectLayer = (o: FabricObject) => {
+  /** Selects a layer; with `add` (Shift / Ctrl / Cmd) it's added to or taken out of the selection. */
+  const selectLayer = (o: FabricObject, add = false) => {
     if (!c || isLocked(o) || !o.visible) return
-    c.setActiveObject(o)
+    if (add) {
+      const cur = c.getActiveObjects()
+      const next = (cur.includes(o) ? cur.filter((x) => x !== o) : [...cur, o])
+        .sort((a, b) => c.getObjects().indexOf(a) - c.getObjects().indexOf(b))
+      c.discardActiveObject()
+      if (next.length === 1) c.setActiveObject(next[0])
+      else if (next.length > 1) c.setActiveObject(new ActiveSelection(next, { canvas: c }))
+    } else {
+      c.setActiveObject(o)
+    }
+    updateFramePassThrough(c)
     c.requestRenderAll()
     rerender()
   }
@@ -1690,6 +1995,23 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       if (mod && (e.key === '=' || e.key === '+')) { e.preventDefault(); zoomBy(ZOOM_STEP); return }
       if (mod && (e.key === '-' || e.key === '_')) { e.preventDefault(); zoomBy(1 / ZOOM_STEP); return }
       if (mod && e.key === '0') { e.preventDefault(); fit(); return }
+      if (cropRef.current) {
+        // while cropping: Enter applies, Escape cancels, arrows move the crop box
+        if (e.key === 'Enter') { e.preventDefault(); endCrop(true) }
+        else if (e.key === 'Escape') { e.preventDefault(); endCrop(false) }
+        else if (e.key.startsWith('Arrow')) {
+          e.preventDefault()
+          const { img, box, ratio } = cropRef.current
+          const step = (e.shiftKey ? 10 : 1) / (img.scaleX || 1)
+          const r = cropRegion(img, box)
+          r.cx += e.key === 'ArrowLeft' ? -step : e.key === 'ArrowRight' ? step : 0
+          r.cy += e.key === 'ArrowUp' ? -step : e.key === 'ArrowDown' ? step : 0
+          placeCropBox(img, box, r, ratio !== 'free')
+          cv.requestRenderAll()
+        }
+        return
+      }
+      if (e.key === 'Escape' && ctxTab) { setCtxTab(null); return }
       if (obj?.isEditing) return
       if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); if (e.shiftKey) redo(); else undo() }
       else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo() }
@@ -1710,6 +2032,16 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     return () => window.removeEventListener('keydown', h)
   })
 
+  // an open toolbar panel closes on a click anywhere else
+  useEffect(() => {
+    if (!ctxTab) return
+    const h = (e: PointerEvent) => {
+      if (!toolbarRef.current?.contains(e.target as Node)) setCtxTab(null)
+    }
+    window.addEventListener('pointerdown', h)
+    return () => window.removeEventListener('pointerdown', h)
+  }, [ctxTab])
+
   // ── Render ──────────────────────────────────────────────────────────────────
   if (authLoading) return <Centered>Loading…</Centered>
   if (!user) return <Centered>Please sign in to use the designer.</Centered>
@@ -1723,7 +2055,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const isText = active instanceof Textbox
   const text = isText ? (active as Textbox) : null
   const hasBg = !!c?.getObjects().some((o) => (o as DObj).isBackground)
-  const stack = c?.getObjects() ?? []
+  // the temporary crop box (always on top) isn't a layer
+  const stack = (c?.getObjects() ?? []).filter((o) => !(o as CropBox)._cropBox)
   const layers = [...stack].reverse()
   const activeObjs = c?.getActiveObjects() ?? []
   const sizeKey = page ? `${page.width}x${page.height}` : ''
@@ -1733,6 +2066,330 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const toolBtn = 'flex flex-col items-center gap-1 p-2 rounded-lg text-[11px] text-gray-600 hover:bg-blue-50 hover:text-blue-700 border border-gray-100'
   const label = 'block text-[10px] font-semibold uppercase tracking-wide text-gray-400 mb-1'
   const toggle = (on: boolean) => `${iconBtn} ${on ? 'bg-blue-100 text-blue-700' : ''}`
+  const chip = 'text-[11px] border border-gray-200 rounded-md px-2 py-1 hover:bg-gray-50'
+
+  // ── Toolbar above the canvas: tabs for what is selected ──
+  const isImage = active instanceof FabricImage
+  const isFrameSel = !!active && isFrame(active)
+  const kind: 'none' | 'multi' | 'text' | 'image' | 'frame' | 'line' | 'shape' =
+    !active ? 'none' : selCount > 1 ? 'multi' : isText ? 'text' : isImage ? 'image'
+      : isFrameSel ? 'frame' : active instanceof Line ? 'line' : 'shape'
+  const kindLabel = {
+    none: 'Page', multi: `${selCount} items`, text: 'Text', image: 'Image', frame: 'Frame', line: 'Line', shape: 'Shape',
+  }[kind]
+  /** The image a crop or clip acts on: the selected image, or the image in the selected frame */
+  const framedImage = c && active
+    ? (isImage ? active : isFrameSel ? imageOfFrame(c, active) : undefined) as FabricImage | undefined
+    : undefined
+
+  const pageBgPanel = () => (
+    <div className="space-y-2 text-xs text-gray-600">
+      <ColorInput label="Background" value={c?.backgroundColor} fallback="#ffffff" onChange={setBackground} />
+      {hasBg && (
+        <button onClick={unlockBackground} className="text-[11px] text-blue-600 hover:underline">
+          Unlock slide image to move or resize it
+        </button>
+      )}
+    </div>
+  )
+
+  const fontPanel = () => text && (
+    <div className="space-y-2">
+      <select
+        value={text.fontFamily}
+        onChange={(e) => setProp('fontFamily', e.target.value)}
+        className="w-full text-xs border border-gray-200 rounded-lg px-2 py-1.5"
+      >
+        {FONTS.map((f) => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
+      </select>
+      <div className="flex items-center gap-1">
+        <input
+          type="number" min={6} max={600}
+          value={Math.round(text.fontSize ?? 40)}
+          onChange={(e) => setProp('fontSize', Math.max(6, Number(e.target.value) || 6))}
+          className="w-16 text-xs border border-gray-200 rounded-lg px-2 py-1"
+          title="Font size"
+        />
+        <button className={toggle(text.fontWeight === 'bold')} onClick={() => setProp('fontWeight', text.fontWeight === 'bold' ? 'normal' : 'bold')} title="Bold"><Bold size={14} /></button>
+        <button className={toggle(text.fontStyle === 'italic')} onClick={() => setProp('fontStyle', text.fontStyle === 'italic' ? 'normal' : 'italic')} title="Italic"><Italic size={14} /></button>
+        <button className={toggle(!!text.underline)} onClick={() => setProp('underline', !text.underline)} title="Underline"><Underline size={14} /></button>
+      </div>
+      <div className="flex items-center gap-1">
+        <button className={toggle(text.textAlign === 'left')} onClick={() => setProp('textAlign', 'left')} title="Align left"><AlignLeft size={14} /></button>
+        <button className={toggle(text.textAlign === 'center')} onClick={() => setProp('textAlign', 'center')} title="Align center"><AlignCenter size={14} /></button>
+        <button className={toggle(text.textAlign === 'right')} onClick={() => setProp('textAlign', 'right')} title="Align right"><AlignRight size={14} /></button>
+        {!(text as AutoText).autoWidth && (
+          <button
+            className="ml-auto text-[10px] text-blue-600 hover:underline"
+            onClick={() => { fitTextWidth(text, true); c?.requestRenderAll(); changed() }}
+            title="Shrink the box to the width of the text"
+          >
+            Fit box to text
+          </button>
+        )}
+      </div>
+      <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
+        Line height
+        <span className="flex items-center gap-1">
+          <input
+            type="range" min={0.5} max={3} step={0.05}
+            value={text.lineHeight ?? 1.16}
+            onChange={(e) => setProp('lineHeight', Number(e.target.value))}
+            className="w-20"
+          />
+          <input
+            type="number" min={0.5} max={3} step={0.05}
+            value={Math.round((text.lineHeight ?? 1.16) * 100) / 100}
+            onChange={(e) => {
+              const v = Number(e.target.value)
+              if (isFinite(v) && v > 0) setProp('lineHeight', Math.min(5, Math.max(0.3, v)))
+            }}
+            className="w-14 text-xs border border-gray-200 rounded-lg px-1.5 py-0.5"
+            title="Line height"
+          />
+        </span>
+      </label>
+    </div>
+  )
+
+  const fillPanel = () => {
+    if (!active) return null
+    const grad = readGradient(active.fill)
+    return (
+      <div className="space-y-2 text-xs text-gray-600">
+        {!isText && (
+          <div className="flex rounded-md bg-gray-100 p-0.5 text-[10px] w-fit">
+            <button
+              onClick={() => grad && setProp('fill', grad.from)}
+              className={`px-2 py-0.5 rounded ${!grad ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+            >
+              Solid
+            </button>
+            <button
+              onClick={() => !grad && setGradient({
+                ...DEFAULT_GRADIENT,
+                from: typeof active.fill === 'string' && active.fill ? active.fill : DEFAULT_GRADIENT.from,
+              })}
+              className={`px-2 py-0.5 rounded ${grad ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+            >
+              Gradient
+            </button>
+          </div>
+        )}
+        {grad && !isText
+          ? <GradientInput value={grad} onChange={setGradient} />
+          : <ColorInput label={isText ? 'Text colour' : 'Fill'} value={active.fill} onChange={(v) => setProp('fill', v)} />}
+      </div>
+    )
+  }
+
+  const borderPanel = () => active && (
+    <div className="space-y-2 text-xs text-gray-600">
+      <ColorInput label={active instanceof Line ? 'Colour' : 'Border'} value={active.stroke} onChange={(v) => setProp('stroke', v)} />
+      <label className="flex items-center justify-between gap-2">
+        {active instanceof Line ? 'Thickness' : 'Border width'}
+        <input type="range" min={0} max={60} value={active.strokeWidth ?? 0}
+          onChange={(e) => setProp('strokeWidth', Number(e.target.value))} className="w-28" />
+      </label>
+      {active instanceof Rect && (
+        <label className="flex items-center justify-between gap-2">
+          Corner radius
+          <input type="range" min={0} max={200} value={active.rx ?? 0}
+            onChange={(e) => setProps({ rx: Number(e.target.value), ry: Number(e.target.value) })}
+            className="w-28" />
+        </label>
+      )}
+    </div>
+  )
+
+  const opacityPanel = () => active && (
+    <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
+      Opacity
+      <input type="range" min={0.05} max={1} step={0.05} value={active.opacity ?? 1}
+        onChange={(e) => setProp('opacity', Number(e.target.value))} className="w-32" />
+      <span className="w-8 text-right tabular-nums text-gray-500">{Math.round((active.opacity ?? 1) * 100)}%</span>
+    </label>
+  )
+
+  const positionPanel = () => (
+    <div className="space-y-2">
+      {selCount > 1 && (
+        <div className="flex items-center gap-1 text-[10px] text-gray-500">
+          Align to
+          <div className="flex rounded-md bg-gray-100 p-0.5 ml-auto">
+            {(['selection', 'page'] as const).map((k) => (
+              <button
+                key={k}
+                onClick={() => setAlignTo(k)}
+                className={`px-1.5 py-0.5 rounded capitalize ${alignTo === k ? 'bg-white shadow-sm text-gray-800' : ''}`}
+              >
+                {k}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+      <div className="flex items-center justify-between">
+        <button className={iconBtn} onClick={() => align('left')} title="Align left"><AlignStartVertical size={15} /></button>
+        <button className={iconBtn} onClick={() => align('hcenter')} title="Centre horizontally"><AlignCenterVertical size={15} /></button>
+        <button className={iconBtn} onClick={() => align('right')} title="Align right"><AlignEndVertical size={15} /></button>
+        <button className={iconBtn} onClick={() => align('top')} title="Align top"><AlignStartHorizontal size={15} /></button>
+        <button className={iconBtn} onClick={() => align('vcenter')} title="Centre vertically"><AlignCenterHorizontal size={15} /></button>
+        <button className={iconBtn} onClick={() => align('bottom')} title="Align bottom"><AlignEndHorizontal size={15} /></button>
+      </div>
+      <div className="flex items-center gap-1 text-[10px] text-gray-500">
+        Space evenly
+        <button className={`${iconBtn} ml-auto`} onClick={() => distribute('h')} title="Space evenly horizontally"><AlignHorizontalSpaceAround size={15} /></button>
+        <button className={iconBtn} onClick={() => distribute('v')} title="Space evenly vertically"><AlignVerticalSpaceAround size={15} /></button>
+      </div>
+      {selCount === 1 && (
+        <div className="flex items-center gap-1 text-[10px] text-gray-500 pt-2 border-t border-gray-100">
+          Layer
+          <button className={`${iconBtn} ml-auto`} onClick={() => layer('top')} title="Bring to front"><ChevronsUp size={15} /></button>
+          <button className={iconBtn} onClick={() => layer('up')} title="Bring forward"><ArrowUp size={15} /></button>
+          <button className={iconBtn} onClick={() => layer('down')} title="Send backward"><ArrowDown size={15} /></button>
+          <button className={iconBtn} onClick={() => layer('bottom')} title="Send to back"><ChevronsDown size={15} /></button>
+        </div>
+      )}
+    </div>
+  )
+
+  const clipPanel = () => {
+    if (!c || !active) return null
+    const framed = isFrameSel || !!active.clipPath
+    const partner = isFrameSel ? imageOfFrame(c, active) : frameOfImage(c, active)
+    return (
+      <div className="space-y-2">
+        <p className="text-[10px] text-gray-500">
+          {isFrameSel ? 'Frame — moving it changes the crop' : framed ? 'Image in frame — moving it changes what shows' : 'Clip the image to a shape'}
+        </p>
+        <div className="flex gap-1">
+          <button className={`flex-1 ${chip}`} onClick={() => clipToPreset('circle')} title="Clip to a circle">◯ Circle</button>
+          <button className={`flex-1 ${chip}`} onClick={() => clipToPreset('rounded')} title="Clip to a rounded rectangle">▢ Rounded</button>
+          <button className={`flex-1 ${chip}`} onClick={() => clipToPreset('ellipse')} title="Clip to an ellipse">⬭ Oval</button>
+        </div>
+        {framed ? (
+          <div className="flex flex-wrap gap-x-3 gap-y-1">
+            {partner && (
+              <button
+                onClick={() => { c.setActiveObject(partner); updateFramePassThrough(c); c.requestRenderAll(); rerender() }}
+                className="text-[11px] text-blue-600 hover:underline"
+              >
+                {isFrameSel ? 'Adjust image' : 'Select frame'}
+              </button>
+            )}
+            {partner && (
+              <button onClick={selectWithPartner} className="text-[11px] text-blue-600 hover:underline" title="Select both to move them together">
+                Move together
+              </button>
+            )}
+            <button onClick={releaseClip} className="text-[11px] text-red-500 hover:underline">Release clip</button>
+            <p className="w-full text-[10px] text-gray-400 leading-snug">Double-click to switch between the frame and its image.</p>
+          </div>
+        ) : (
+          <p className="text-[10px] text-gray-400 leading-snug">
+            Or draw a box or circle over the image, Shift-click to select both, and clip to it.
+          </p>
+        )}
+      </div>
+    )
+  }
+
+  const replacePanel = () => isImage && (
+    <div className="space-y-2">
+      <div className="flex gap-1.5">
+        <button onClick={() => { setCtxTab(null); replaceFileRef.current?.click() }} className={`flex-1 ${chip}`}>Upload…</button>
+        <button
+          onClick={() => { setCtxTab(null); setReplaceTarget(active as FabricImage); setLeftTab('assets') }}
+          className={`flex-1 ${chip}`}
+        >
+          From library
+        </button>
+      </div>
+      <p className="text-[10px] text-gray-400 leading-snug">Keeps the position, size, frame and adjustments.</p>
+      {(active as DObj).driveId && (
+        <button onClick={() => { setCtxTab(null); addSelectedToAssets() }} className="text-[11px] text-blue-600 hover:underline">
+          + Add this image to the asset library
+        </button>
+      )}
+    </div>
+  )
+
+  const adjustPanel = () => isImage && c && (
+    <ImageAdjustPanel key={objectKey(active)} image={active as FabricImage} canvas={c} onChange={changed} />
+  )
+
+  const angle = normAngle(active?.angle ?? 0)
+  const rotatePanel = () => (
+    <div className="space-y-2 text-xs text-gray-600">
+      <div className="flex items-center gap-2">
+        <label className="flex items-center gap-1.5">
+          Angle
+          <span className="relative">
+            <input
+              key={angle} // shows the new angle after a drag on the canvas
+              type="number" step={1} defaultValue={angle}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') setAngle(Number((e.target as HTMLInputElement).value))
+                if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+                  e.preventDefault()
+                  setAngle(angle + (e.key === 'ArrowUp' ? 1 : -1) * (e.shiftKey ? 15 : 1))
+                }
+              }}
+              onBlur={(e) => { const n = Number(e.target.value); if (n !== angle) setAngle(n) }}
+              className="w-20 border border-gray-200 rounded-lg pl-2 pr-5 py-1 tabular-nums"
+              aria-label="Rotation angle in degrees"
+            />
+            <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10px] text-gray-400 pointer-events-none">°</span>
+          </span>
+        </label>
+        {angle !== 0 && (
+          <button onClick={() => setAngle(0)} className="ml-auto text-[11px] text-blue-600 hover:underline">Reset</button>
+        )}
+      </div>
+      <input
+        type="range" min={0} max={359} step={1} value={angle}
+        onChange={(e) => setAngle(Number(e.target.value))}
+        className="w-full accent-blue-600"
+        aria-label="Rotation"
+      />
+      <div className="flex gap-1">
+        <button className={`flex-1 ${chip}`} onClick={() => setAngle(angle - 90)} title="Rotate 90° anticlockwise">↺ 90°</button>
+        <button className={`flex-1 ${chip}`} onClick={() => setAngle(angle + 90)} title="Rotate 90° clockwise">↻ 90°</button>
+        <button className={`flex-1 ${chip}`} onClick={() => setAngle(angle + 180)} title="Rotate 180°">180°</button>
+      </div>
+      <p className="text-[10px] text-gray-400 leading-snug">
+        Type an angle and press Enter, or drag the round handle on the canvas (hold Shift for 15° steps).
+      </p>
+    </div>
+  )
+
+  type CtxTab = { key: string; label: string; icon: ReactNode; panel?: () => ReactNode; action?: () => void; wide?: boolean }
+  const tabs: CtxTab[] = []
+  const pair = clipPair()
+  if (kind === 'none') tabs.push({ key: 'bg', label: 'Background', icon: <Palette size={14} />, panel: pageBgPanel })
+  if (kind === 'text') {
+    tabs.push({ key: 'font', label: 'Font', icon: <ALargeSmall size={14} />, panel: fontPanel })
+    tabs.push({ key: 'fill', label: 'Colour', icon: <Palette size={14} />, panel: fillPanel })
+  }
+  if (kind === 'shape') {
+    tabs.push({ key: 'fill', label: 'Fill', icon: <Palette size={14} />, panel: fillPanel })
+    tabs.push({ key: 'border', label: 'Border', icon: <PenLine size={14} />, panel: borderPanel })
+  }
+  if (kind === 'line') tabs.push({ key: 'border', label: 'Line', icon: <PenLine size={14} />, panel: borderPanel })
+  if (framedImage) tabs.push({ key: 'crop', label: 'Crop', icon: <Crop size={14} />, action: () => startCrop(framedImage) })
+  if (kind === 'image' || kind === 'frame') tabs.push({ key: 'clip', label: kind === 'frame' ? 'Frame' : 'Shape', icon: <Shapes size={14} />, panel: clipPanel })
+  if (kind === 'image') {
+    tabs.push({ key: 'adjust', label: 'Adjust', icon: <SlidersHorizontal size={14} />, panel: adjustPanel, wide: true })
+    tabs.push({ key: 'replace', label: 'Replace', icon: <RefreshCw size={14} />, panel: replacePanel })
+  }
+  if (pair) tabs.push({ key: 'clipPair', label: 'Clip image to shape', icon: <Shapes size={14} />, action: clipToSelectedShape })
+  if (kind === 'text' || kind === 'image' || kind === 'shape' || kind === 'line') {
+    tabs.push({ key: 'opacity', label: 'Transparency', icon: <Droplet size={14} />, panel: opacityPanel })
+  }
+  if (active) tabs.push({ key: 'rotate', label: `Rotate ${angle}°`, icon: <RotateCw size={14} />, panel: rotatePanel })
+  if (active) tabs.push({ key: 'position', label: selCount > 1 ? 'Align' : 'Position', icon: <Move size={14} />, panel: positionPanel })
+  const openTab = tabs.find((t) => t.key === ctxTab && t.panel)
 
   return (
     <div className="fixed inset-0 z-50 flex flex-col bg-gray-100">
@@ -1894,261 +2551,17 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
               ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
               onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) addImage(f) }}
             />
+            <input
+              ref={replaceFileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
+              onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) replaceFromFile(f) }}
+            />
           </div>
 
-          <div>
-            <span className={label}>Page</span>
-            <div className="space-y-1 text-xs text-gray-600">
-              <span>Background</span>
-              <ColorInput label="Background" value={c?.backgroundColor} fallback="#ffffff" onChange={setBackground} />
-            </div>
-            {hasBg && (
-              <button onClick={unlockBackground} className="mt-2 text-[11px] text-blue-600 hover:underline">
-                Unlock slide image to move or resize it
-              </button>
-            )}
-          </div>
-
-          {active ? (
-            <div className="space-y-3">
-              <span className={label}>
-                {selCount > 1 ? `${selCount} items selected` : `Selected ${isText ? 'text' : 'object'}`}
-              </span>
-
-              {/* Align & space evenly */}
-              <div className="space-y-1.5 pb-2 border-b border-gray-100">
-                {selCount > 1 && (
-                  <div className="flex items-center gap-1 text-[10px] text-gray-500">
-                    Align to
-                    <div className="flex rounded-md bg-gray-100 p-0.5 ml-auto">
-                      {(['selection', 'page'] as const).map((k) => (
-                        <button
-                          key={k}
-                          onClick={() => setAlignTo(k)}
-                          className={`px-1.5 py-0.5 rounded capitalize ${alignTo === k ? 'bg-white shadow-sm text-gray-800' : ''}`}
-                        >
-                          {k}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-                <div className="flex items-center justify-between">
-                  <button className={iconBtn} onClick={() => align('left')} title="Align left"><AlignStartVertical size={15} /></button>
-                  <button className={iconBtn} onClick={() => align('hcenter')} title="Centre horizontally"><AlignCenterVertical size={15} /></button>
-                  <button className={iconBtn} onClick={() => align('right')} title="Align right"><AlignEndVertical size={15} /></button>
-                  <button className={iconBtn} onClick={() => align('top')} title="Align top"><AlignStartHorizontal size={15} /></button>
-                  <button className={iconBtn} onClick={() => align('vcenter')} title="Centre vertically"><AlignCenterHorizontal size={15} /></button>
-                  <button className={iconBtn} onClick={() => align('bottom')} title="Align bottom"><AlignEndHorizontal size={15} /></button>
-                </div>
-                <div className="flex items-center gap-1 text-[10px] text-gray-500">
-                  Space evenly
-                  <button className={`${iconBtn} ml-auto`} onClick={() => distribute('h')} title="Space evenly horizontally"><AlignHorizontalSpaceAround size={15} /></button>
-                  <button className={iconBtn} onClick={() => distribute('v')} title="Space evenly vertically"><AlignVerticalSpaceAround size={15} /></button>
-                </div>
-              </div>
-
-              {text && (
-                <>
-                  <select
-                    value={text.fontFamily}
-                    onChange={(e) => setProp('fontFamily', e.target.value)}
-                    className="w-full text-xs border border-gray-200 rounded-lg px-2 py-1.5"
-                  >
-                    {FONTS.map((f) => <option key={f} value={f} style={{ fontFamily: f }}>{f}</option>)}
-                  </select>
-                  <div className="flex items-center gap-1">
-                    <input
-                      type="number" min={6} max={600}
-                      value={Math.round(text.fontSize ?? 40)}
-                      onChange={(e) => setProp('fontSize', Math.max(6, Number(e.target.value) || 6))}
-                      className="w-16 text-xs border border-gray-200 rounded-lg px-2 py-1"
-                      title="Font size"
-                    />
-                    <button className={toggle(text.fontWeight === 'bold')} onClick={() => setProp('fontWeight', text.fontWeight === 'bold' ? 'normal' : 'bold')} title="Bold"><Bold size={14} /></button>
-                    <button className={toggle(text.fontStyle === 'italic')} onClick={() => setProp('fontStyle', text.fontStyle === 'italic' ? 'normal' : 'italic')} title="Italic"><Italic size={14} /></button>
-                    <button className={toggle(!!text.underline)} onClick={() => setProp('underline', !text.underline)} title="Underline"><Underline size={14} /></button>
-                  </div>
-                  <div className="flex items-center gap-1">
-                    <button className={toggle(text.textAlign === 'left')} onClick={() => setProp('textAlign', 'left')} title="Align left"><AlignLeft size={14} /></button>
-                    <button className={toggle(text.textAlign === 'center')} onClick={() => setProp('textAlign', 'center')} title="Align center"><AlignCenter size={14} /></button>
-                    <button className={toggle(text.textAlign === 'right')} onClick={() => setProp('textAlign', 'right')} title="Align right"><AlignRight size={14} /></button>
-                    {!(text as AutoText).autoWidth && (
-                      <button
-                        className="ml-auto text-[10px] text-blue-600 hover:underline"
-                        onClick={() => { fitTextWidth(text, true); c?.requestRenderAll(); changed() }}
-                        title="Shrink the box to the width of the text"
-                      >
-                        Fit box to text
-                      </button>
-                    )}
-                  </div>
-                </>
-              )}
-
-              {!(active instanceof FabricImage) && !(active instanceof Line) && !isFrame(active) && (
-                <div className="space-y-1 text-xs text-gray-600">
-                  {(() => {
-                    const grad = readGradient(active.fill)
-                    return (<>
-                      <div className="flex items-center justify-between">
-                        <span>{isText ? 'Text colour' : 'Fill'}</span>
-                        {!isText && (
-                          <div className="flex rounded-md bg-gray-100 p-0.5 text-[10px]">
-                            <button
-                              onClick={() => grad && setProp('fill', grad.from)}
-                              className={`px-1.5 py-0.5 rounded ${!grad ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
-                            >
-                              Solid
-                            </button>
-                            <button
-                              onClick={() => !grad && setGradient({
-                                ...DEFAULT_GRADIENT,
-                                from: typeof active.fill === 'string' && active.fill ? active.fill : DEFAULT_GRADIENT.from,
-                              })}
-                              className={`px-1.5 py-0.5 rounded ${grad ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
-                            >
-                              Gradient
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      {grad && !isText
-                        ? <GradientInput value={grad} onChange={setGradient} />
-                        : <ColorInput label={isText ? 'Text colour' : 'Fill'} value={active.fill} onChange={(v) => setProp('fill', v)} />}
-                    </>)
-                  })()}
-                </div>
-              )}
-              {!isText && !(active instanceof FabricImage) && (
-                <>
-                  <div className="space-y-1 text-xs text-gray-600">
-                    <span>{active instanceof Line ? 'Colour' : 'Border'}</span>
-                    <ColorInput label={active instanceof Line ? 'Colour' : 'Border'} value={active.stroke} onChange={(v) => setProp('stroke', v)} />
-                  </div>
-                  <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
-                    {active instanceof Line ? 'Thickness' : 'Border width'}
-                    <input type="range" min={0} max={60} value={active.strokeWidth ?? 0}
-                      onChange={(e) => setProp('strokeWidth', Number(e.target.value))} className="w-24" />
-                  </label>
-                </>
-              )}
-              {active instanceof Rect && (
-                <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
-                  Corner radius
-                  <input type="range" min={0} max={200} value={active.rx ?? 0}
-                    onChange={(e) => setProps({ rx: Number(e.target.value), ry: Number(e.target.value) })}
-                    className="w-24" />
-                </label>
-              )}
-              <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
-                Opacity
-                <input type="range" min={0.05} max={1} step={0.05} value={active.opacity ?? 1}
-                  onChange={(e) => setProp('opacity', Number(e.target.value))} className="w-24" />
-              </label>
-
-              {/* Clip to shape */}
-              {(() => {
-                const pair = clipPair()
-                if (pair) {
-                  return (
-                    <button
-                      onClick={clipToSelectedShape}
-                      className="w-full text-[11px] bg-purple-50 text-purple-700 border border-purple-200 rounded-lg px-2 py-1.5 hover:bg-purple-100"
-                    >
-                      ✂ Clip image to this shape
-                    </button>
-                  )
-                }
-                const frameSel = !!c && isFrame(active)
-                if (!(active instanceof FabricImage) && !frameSel) return null
-                const framed = frameSel || !!active.clipPath
-                const partner = c && (frameSel ? imageOfFrame(c, active) : frameOfImage(c, active))
-                const chip = 'flex-1 text-[11px] border border-gray-200 rounded-md py-1 hover:bg-gray-50'
-                return (
-                  <div className="space-y-1">
-                    <span className="text-[10px] text-gray-500">
-                      {frameSel ? 'Frame — moving it changes the crop' : framed ? 'Image in frame — moving it changes what shows' : 'Clip to shape'}
-                    </span>
-                    <div className="flex gap-1">
-                      <button className={chip} onClick={() => clipToPreset('circle')} title="Crop to a circle">◯ Circle</button>
-                      <button className={chip} onClick={() => clipToPreset('rounded')} title="Crop to a rounded rectangle">▢ Rounded</button>
-                      <button className={chip} onClick={() => clipToPreset('ellipse')} title="Crop to an ellipse">⬭ Oval</button>
-                    </div>
-                    {framed ? (
-                      <div className="flex flex-wrap gap-x-3 gap-y-1">
-                        {partner && (
-                          <button
-                            onClick={() => { c!.setActiveObject(partner); updateFramePassThrough(c!); c!.requestRenderAll(); rerender() }}
-                            className="text-[11px] text-blue-600 hover:underline"
-                          >
-                            {frameSel ? 'Adjust image' : 'Select frame'}
-                          </button>
-                        )}
-                        {partner && (
-                          <button onClick={selectWithPartner} className="text-[11px] text-blue-600 hover:underline" title="Select both to move them together">
-                            Move together
-                          </button>
-                        )}
-                        <button onClick={releaseClip} className="text-[11px] text-red-500 hover:underline">Release clip</button>
-                        <p className="w-full text-[10px] text-gray-400 leading-snug">Double-click to switch between the frame and its image.</p>
-                      </div>
-                    ) : (
-                      <p className="text-[10px] text-gray-400 leading-snug">
-                        Or draw a box or circle over the image, Shift-click to select both, and clip to it.
-                      </p>
-                    )}
-                  </div>
-                )
-              })()}
-
-              {active instanceof FabricImage && (
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-[10px] text-gray-500">Replace image:</span>
-                  <button
-                    onClick={() => replaceFileRef.current?.click()}
-                    className="text-[11px] border border-gray-200 rounded-md px-2 py-0.5 hover:bg-gray-50"
-                  >
-                    Upload…
-                  </button>
-                  <button
-                    onClick={() => { setReplaceTarget(active); setLeftTab('assets') }}
-                    className="text-[11px] border border-gray-200 rounded-md px-2 py-0.5 hover:bg-gray-50"
-                  >
-                    From library
-                  </button>
-                  <input
-                    ref={replaceFileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
-                    onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) replaceFromFile(f) }}
-                  />
-                </div>
-              )}
-
-              {active instanceof FabricImage && (active as DObj).driveId && (
-                <button onClick={addSelectedToAssets} className="text-[11px] text-blue-600 hover:underline">
-                  + Add to asset library
-                </button>
-              )}
-
-              {/* {active instanceof FabricImage && c && (
-                // <ImageAdjustPanel key={objectKey(active)} image={active} canvas={c} onChange={changed} />
-              )} */}
-
-              <div className="flex items-center gap-1 flex-wrap pt-1 border-t border-gray-100">
-                <button className={iconBtn} onClick={() => layer('top')} title="Bring to front"><ChevronsUp size={15} /></button>
-                <button className={iconBtn} onClick={() => layer('up')} title="Bring forward"><ArrowUp size={15} /></button>
-                <button className={iconBtn} onClick={() => layer('down')} title="Send backward"><ArrowDown size={15} /></button>
-                <button className={iconBtn} onClick={() => layer('bottom')} title="Send to back"><ChevronsDown size={15} /></button>
-                <button className={iconBtn} onClick={duplicate} title="Duplicate (Ctrl+D)"><Copy size={15} /></button>
-                <button className={`${iconBtn} text-red-500`} onClick={removeSelected} title="Delete (Del)"><Trash2 size={15} /></button>
-              </div>
-            </div>
-          ) : (
-            <p className="text-[11px] text-gray-400 leading-relaxed">
-              Select something on the page to change it. Double-click text to edit it.
-              Arrow keys nudge (Shift for 10px), Delete removes, Ctrl+D duplicates.
-            </p>
-          )}
+          <p className="text-[11px] text-gray-400 leading-relaxed">
+            Select something on the page and its options appear in the bar above the canvas.
+            Double-click text to edit it, or an image to crop it. Arrow keys nudge (Shift for 10px),
+            Delete removes, Ctrl+D duplicates.
+          </p>
 
           {/* ── Layers: top of the stack first ── */}
           <div>
@@ -2173,11 +2586,11 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
                         dragLayer.current = null
                         if (from && from !== o) moveLayerTo(from, stackIdx)
                       }}
-                      onClick={() => selectLayer(o)}
+                      onClick={(e) => selectLayer(o, e.shiftKey || e.ctrlKey || e.metaKey)}
                       className={`group flex items-center gap-1.5 px-1.5 py-1 rounded-md text-xs cursor-pointer select-none
                         ${selected ? 'bg-blue-100 text-blue-800' : 'hover:bg-gray-50 text-gray-700'}
                         ${o.visible ? '' : 'opacity-50'}`}
-                      title="Click to select, drag to reorder, double-click to rename"
+                      title="Click to select (Shift-click to add more), drag to reorder, double-click to rename"
                     >
                       <GripVertical size={12} className="text-gray-300 flex-shrink-0 cursor-grab" />
                       <span className="text-gray-400 flex-shrink-0">{layerIcon(o)}</span>
@@ -2224,6 +2637,82 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
 
         {/* ── Centre: canvas + page strip ── */}
         <main className="flex-1 flex flex-col min-w-0">
+          {/* ── Options for the selection, as tabs that open a panel ── */}
+          {status === 'ready' && (
+            <div ref={toolbarRef} className="relative z-20 h-11 bg-white border-b border-gray-200 flex items-center gap-1 px-3 flex-shrink-0">
+              {cropRatio ? (
+                <div className="flex-1 flex items-center gap-1 min-w-0 overflow-x-auto">
+                  <span className="flex items-center gap-1 text-xs font-semibold text-gray-700 mr-2 flex-shrink-0">
+                    <Crop size={14} /> Crop
+                  </span>
+                  {CROP_RATIOS.map((r) => (
+                    <button
+                      key={r.key}
+                      onClick={() => chooseCropRatio(r.key)}
+                      className={`flex-shrink-0 text-[11px] rounded-md px-2 py-1 border
+                        ${cropRatio === r.key ? 'bg-purple-600 border-purple-600 text-white' : 'border-gray-200 text-gray-600 hover:bg-gray-50'}`}
+                      title={r.key === 'page' ? 'Same shape as the page' : r.key === 'original' ? 'Shape of the original picture' : undefined}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                  <div className="flex-1" />
+                  <button onClick={resetCrop} className={`flex-shrink-0 ${chip}`} title="Show the whole picture">Reset</button>
+                  <button onClick={() => endCrop(false)} className={`flex-shrink-0 ${chip} flex items-center gap-1`} title="Cancel (Esc)">
+                    <X size={12} /> Cancel
+                  </button>
+                  <button
+                    onClick={() => endCrop(true)}
+                    className="flex-shrink-0 text-[11px] bg-blue-600 text-white rounded-md px-3 py-1 hover:bg-blue-700 flex items-center gap-1"
+                    title="Apply (Enter)"
+                  >
+                    <Check size={12} /> Done
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400 mr-2 flex-shrink-0">{kindLabel}</span>
+                  {tabs.map((t) => (
+                    <div key={t.key} className="relative flex-shrink-0">
+                      <button
+                        onClick={() => {
+                          if (t.action) { setCtxTab(null); t.action() }
+                          else setCtxTab(ctxTab === t.key ? null : t.key)
+                        }}
+                        className={`flex items-center gap-1.5 text-xs rounded-md px-2.5 py-1.5
+                          ${openTab?.key === t.key ? 'bg-blue-100 text-blue-700' : 'text-gray-600 hover:bg-gray-100'}
+                          ${t.key === 'clipPair' ? 'bg-purple-50 text-purple-700 hover:bg-purple-100' : ''}`}
+                      >
+                        {t.icon}{t.label}
+                      </button>
+                      {openTab?.key === t.key && (
+                        <div
+                          className={`absolute left-0 top-full mt-1.5 ${t.wide ? 'w-72' : 'w-64'} max-h-[calc(100vh-14rem)] overflow-y-auto
+                            bg-white border border-gray-200 rounded-xl shadow-lg p-3`}
+                        >
+                          <div className="flex items-center justify-between mb-2">
+                            <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">{t.label}</span>
+                            <button onClick={() => setCtxTab(null)} className="text-gray-400 hover:text-gray-700" title="Close (Esc)"><X size={13} /></button>
+                          </div>
+                          {t.panel!()}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                  {kind === 'none' && (
+                    <span className="text-[11px] text-gray-400 ml-2 truncate">Select something on the page to see its options.</span>
+                  )}
+                  <div className="flex-1" />
+                  {active && (
+                    <>
+                      <button className={iconBtn} onClick={duplicate} title="Duplicate (Ctrl+D)"><Copy size={15} /></button>
+                      <button className={`${iconBtn} text-red-500`} onClick={removeSelected} title="Delete (Del)"><Trash2 size={15} /></button>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+          )}
           <div ref={areaRef} className="flex-1 min-h-0 flex items-center justify-center overflow-hidden relative">
             <div ref={hostRef} className="absolute inset-0" />
             {status === 'ready' && (

@@ -54,6 +54,13 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
   }
   const set = <K extends keyof AdjustValues>(k: K, val: AdjustValues[K]) => apply({ ...v, [k]: val })
 
+  // all sections start closed; only one is open at a time
+  const [openSection, setOpenSection] = useState<string | null>(null)
+  const section = (key: string) => ({
+    open: openSection === key,
+    onToggle: () => setOpenSection((cur) => (cur === key ? null : key)),
+  })
+
   const changed = JSON.stringify(v) !== JSON.stringify(ADJUST_DEFAULTS)
   const slider = (k: 'exposure' | 'contrast' | 'highlights' | 'shadows' | 'whites' | 'blacks' | 'temperature' | 'tint' | 'vibrance' | 'saturation', label: string, opts: { min?: number; max?: number; step?: number; track?: string } = {}) => (
     <Slider
@@ -63,7 +70,7 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
   )
 
   return (
-    <div className="space-y-1 border-t border-gray-100 pt-2">
+    <div className="space-y-1 border-t border-gray-100 pt-2 hidden ">
       <div className="flex items-center justify-between">
         <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Adjust image</span>
         {changed && (
@@ -71,7 +78,7 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
         )}
       </div>
 
-      <Section title="Light" open>
+      <Section {...section('light')} title="Light">
         {slider('exposure', 'Exposure', { min: -3, max: 3, step: 0.05 })}
         {slider('contrast', 'Contrast')}
         {slider('highlights', 'Highlights')}
@@ -80,18 +87,18 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
         {slider('blacks', 'Blacks')}
       </Section>
 
-      <Section title="Colour">
+      <Section {...section('colour')} title="Colour">
         {slider('temperature', 'Temperature', { track: 'linear-gradient(to right, #3b82f6, #e5e7eb, #f59e0b)' })}
         {slider('tint', 'Tint', { track: 'linear-gradient(to right, #22c55e, #e5e7eb, #d946ef)' })}
         {slider('vibrance', 'Vibrance')}
         {slider('saturation', 'Saturation', { track: 'linear-gradient(to right, #9ca3af, #ef4444)' })}
       </Section>
 
-      <Section title="Curves">
+      <Section {...section('curves')} title="Curves">
         <CurvesEditor curves={v.curves} onChange={(curves) => set('curves', curves)} />
       </Section>
 
-      <Section title="Colour grading">
+      <Section {...section('grading')} title="Colour grading">
         <div className="flex justify-between">
           <Wheel label="Shadows" value={v.gradeShadows} onChange={(w) => set('gradeShadows', w)} onReset={() => set('gradeShadows', ADJUST_DEFAULTS.gradeShadows)} />
           <Wheel label="Midtones" value={v.gradeMidtones} onChange={(w) => set('gradeMidtones', w)} onReset={() => set('gradeMidtones', ADJUST_DEFAULTS.gradeMidtones)} />
@@ -103,15 +110,23 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
   )
 }
 
-function Section({ title, open, children }: { title: string; open?: boolean; children: React.ReactNode }) {
+/** One section of an accordion: opening it closes the others. */
+function Section({ title, open, onToggle, children }: {
+  title: string; open: boolean; onToggle: () => void; children: React.ReactNode
+}) {
   return (
-    <details open={open} className="group">
-      <summary className="cursor-pointer select-none list-none flex items-center gap-1 text-[11px] font-medium text-gray-600 py-1 hover:text-gray-900">
-        <span className="inline-block w-3 text-gray-400 transition-transform group-open:rotate-90">▸</span>
+    <div>
+      <button
+        type="button"
+        onClick={onToggle}
+        aria-expanded={open}
+        className="w-full cursor-pointer select-none flex items-center gap-1 text-[11px] font-medium text-gray-600 py-1 hover:text-gray-900"
+      >
+        <span className={`inline-block w-3 text-gray-400 transition-transform ${open ? 'rotate-90' : ''}`}>▸</span>
         {title}
-      </summary>
-      <div className="space-y-1.5 pl-1 pb-1">{children}</div>
-    </details>
+      </button>
+      {open && <div className="space-y-1.5 pl-1 pb-1">{children}</div>}
+    </div>
   )
 }
 
