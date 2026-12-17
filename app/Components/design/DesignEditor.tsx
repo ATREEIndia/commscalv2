@@ -19,7 +19,7 @@ import {
   Underline, Undo2, ChevronsUp, ChevronsDown,
   AlignStartVertical, AlignCenterVertical, AlignEndVertical, AlignStartHorizontal, AlignCenterHorizontal,
   AlignEndHorizontal, AlignHorizontalSpaceAround, AlignVerticalSpaceAround, Eye, EyeOff, Lock, Unlock, GripVertical, Layers,
-  Crop, SlidersHorizontal, Palette, Move, RefreshCw, Shapes, Check, X, Droplet, PenLine, ALargeSmall, RotateCw,
+  Crop, SlidersHorizontal, Palette, Move, RefreshCw, Shapes, Check, X, Droplet, PenLine, ALargeSmall, RotateCw, Link2, Unlink2,
 } from 'lucide-react'
 import { auth, firestore } from '../../firebase/firebase'
 import { UserMyAppContext } from '../../Context/MyAppContext'
@@ -36,6 +36,9 @@ import ColorInput from './ColorInput'
 import GradientInput, { DEFAULT_GRADIENT, makeGradient, readGradient, type GradientSpec } from './GradientInput'
 // registers the PhotoAdjust filter, so saved adjustments load with their pages
 import './photoAdjust'
+// lets boxes have a radius per corner and a border width per side (saved as `radii` / `borders`)
+import type { Borders, Radii } from './cornerRadii'
+import './cornerRadii'
 import ImageAdjustPanel, { objectKey } from './ImageAdjustPanel'
 import TemplatesPanel from './TemplatesPanel'
 
@@ -174,7 +177,9 @@ function syncClip(frame: FabricObject, img: FabricObject) {
   if (!clip) return
   if (frame instanceof Circle) clip.set({ radius: frame.radius })
   else if (frame instanceof Ellipse) clip.set({ rx: frame.rx, ry: frame.ry })
-  else if (frame instanceof Rect) clip.set({ width: frame.width, height: frame.height, rx: frame.rx, ry: frame.ry })
+  else if (frame instanceof Rect) {
+    clip.set({ width: frame.width, height: frame.height, rx: frame.rx, ry: frame.ry, radii: frame.radii ? [...frame.radii] : undefined })
+  }
   clip.set({ strokeWidth: frame.strokeWidth })
   // calcTransformMatrix includes any group selection the frame is in
   util.applyTransformToObject(clip, frame.calcTransformMatrix())
@@ -366,6 +371,32 @@ function bakeTextScale(o: FabricObject | undefined) {
   })
   o.initDimensions()
   o.setCoords()
+}
+
+/**
+ * Folds a resize of a box, ellipse or circle into its real size (scale back to 1),
+ * so a stretch doesn't stretch its border or corners with it. The outer size,
+ * border included, stays exactly what the drag made it.
+ */
+function bakeShapeScale(o: FabricObject | undefined): boolean {
+  if (!(o instanceof Rect || o instanceof Ellipse || o instanceof Circle)) return false
+  const sx = o.scaleX ?? 1
+  const sy = o.scaleY ?? 1
+  if (Math.abs(sx) === 1 && Math.abs(sy) === 1) return false
+  const s = o.strokeUniform ? 0 : (o.strokeWidth ?? 0) // fabric's outer size includes the border
+  const size = (v: number, k: number) => Math.max(1, (v + s) * Math.abs(k) - s)
+  if (o instanceof Circle) {
+    // a circle can only grow evenly; an uneven stretch stays a scale
+    if (Math.abs(Math.abs(sx) - Math.abs(sy)) > 1e-6) return false
+    o.set({ radius: size(o.radius * 2, sx) / 2 })
+  } else if (o instanceof Ellipse) {
+    o.set({ rx: size(o.rx * 2, sx) / 2, ry: size(o.ry * 2, sy) / 2 })
+  } else {
+    o.set({ width: size(o.width, sx), height: size(o.height, sy) })
+  }
+  o.set({ scaleX: Math.sign(sx) || 1, scaleY: Math.sign(sy) || 1 })
+  o.setCoords()
+  return true
 }
 
 function prepareObject(o: FabricObject) {
@@ -862,6 +893,13 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     }
     c.on('object:moving', keepCropInside)
     c.on('object:scaling', keepCropInside)
+    // shapes take the new size itself, so borders and corners keep their thickness
+    c.on('object:scaling', (e) => {
+      const o = e.target
+      if (o === cropRef.current?.box || !bakeShapeScale(o)) return
+      // the drag measures from its starting scale, which is now the shape's size
+      if (e.transform) Object.assign(e.transform.original, { scaleX: o.scaleX, scaleY: o.scaleY })
+    })
     // keep crops following their frames live while dragging
     const live = () => syncAllClips(c)
     c.on('object:moving', live)
@@ -2186,21 +2224,126 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   const borderPanel = () => active && (
     <div className="space-y-2 text-xs text-gray-600">
       <ColorInput label={active instanceof Line ? 'Colour' : 'Border'} value={active.stroke} onChange={(v) => setProp('stroke', v)} />
-      <label className="flex items-center justify-between gap-2">
-        {active instanceof Line ? 'Thickness' : 'Border width'}
-        <input type="range" min={0} max={60} value={active.strokeWidth ?? 0}
-          onChange={(e) => setProp('strokeWidth', Number(e.target.value))} className="w-28" />
-      </label>
-      {active instanceof Rect && (
+      {active instanceof Rect ? borderWidthControls(active) : (
         <label className="flex items-center justify-between gap-2">
-          Corner radius
-          <input type="range" min={0} max={200} value={active.rx ?? 0}
-            onChange={(e) => setProps({ rx: Number(e.target.value), ry: Number(e.target.value) })}
-            className="w-28" />
+          {active instanceof Line ? 'Thickness' : 'Border width'}
+          <input type="range" min={0} max={60} value={active.strokeWidth ?? 0}
+            onChange={(e) => setProp('strokeWidth', Number(e.target.value))} className="w-28" />
         </label>
       )}
+      {active instanceof Rect && cornerControls(active)}
     </div>
   )
+
+  /** "All same" / "Separate" switch for the corner and border controls. */
+  const linkToggle = (linked: boolean, onClick: () => void, what: string) => (
+    <button
+      onClick={onClick}
+      className={`flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] ${linked ? 'bg-violet-100 text-violet-700' : 'bg-gray-100 text-gray-500 hover:bg-gray-200'}`}
+      title={linked ? `Set each ${what} separately` : `Use the same value for every ${what}`}
+    >
+      {linked ? <Link2 size={12} /> : <Unlink2 size={12} />}
+      {linked ? 'All same' : 'Separate'}
+    </button>
+  )
+
+  /** One border width for the whole box, or (unlinked) a width per side. */
+  const borderWidthControls = (rect: Rect) => {
+    const borders = rect.borders
+    const linked = !borders
+    const all = Math.round(rect.strokeWidth ?? 0)
+    const toggle = () => linked
+      ? setProps({ borders: [all, all, all, all] as Borders })
+      : setProps({ borders: undefined, strokeWidth: Math.max(...borders) })
+    const setSide = (i: number, v: number) => {
+      if (!borders) return
+      const next = [...borders] as Borders
+      next[i] = Math.max(0, v || 0)
+      // fabric's bounds allow for strokeWidth, so it follows the widest side
+      setProps({ borders: next, strokeWidth: Math.max(...next) })
+    }
+    const sides: [string, number][] = [['Top', 0], ['Right', 1], ['Bottom', 2], ['Left', 3]]
+    return (
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          Border width
+          {linkToggle(linked, toggle, 'side')}
+        </div>
+        {linked ? (
+          <div className="flex items-center gap-2">
+            <input type="range" min={0} max={60} value={all}
+              onChange={(e) => setProp('strokeWidth', Number(e.target.value))} className="flex-1" />
+            <input type="number" min={0} value={all}
+              onChange={(e) => setProp('strokeWidth', Math.max(0, Number(e.target.value) || 0))}
+              className="w-12 rounded border border-gray-200 px-1 py-0.5 text-right tabular-nums" />
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-1.5">
+            {sides.map(([label, i]) => (
+              <label key={i} className="flex items-center gap-1 rounded border border-gray-200 px-1.5 py-0.5" title={`${label} border`}>
+                {/* a small square with this side drawn solid */}
+                <span className="h-2.5 w-2.5 shrink-0 border border-dashed border-gray-300"
+                  style={{ [`border${label}`]: '2px solid #6b7280' }} />
+                <input type="number" min={0} value={Math.round(borders[i])}
+                  onChange={(e) => setSide(i, Number(e.target.value))}
+                  className="w-full min-w-0 bg-transparent text-right tabular-nums outline-none" />
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  /** One radius for all corners, or (unlinked) a radius per corner. */
+  const cornerControls = (rect: Rect) => {
+    const radii = rect.radii
+    const linked = !radii
+    const all = Math.round(rect.rx ?? 0)
+    const toggle = () => linked
+      ? setProps({ radii: [all, all, all, all] as Radii })
+      : setProps({ radii: undefined, rx: radii[0], ry: radii[0] })
+    const setCorner = (i: number, v: number) => {
+      if (!radii) return
+      const next = [...radii] as Radii
+      next[i] = Math.max(0, v || 0)
+      setProps({ radii: next })
+    }
+    const corners: [string, number][] = [['Top left', 0], ['Top right', 1], ['Bottom left', 3], ['Bottom right', 2]]
+    return (
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          Corner radius
+          {linkToggle(linked, toggle, 'corner')}
+        </div>
+        {linked ? (
+          <div className="flex items-center gap-2">
+            <input type="range" min={0} max={200} value={all}
+              onChange={(e) => setProps({ rx: Number(e.target.value), ry: Number(e.target.value) })}
+              className="flex-1" />
+            <input type="number" min={0} value={all}
+              onChange={(e) => setProps({ rx: Math.max(0, Number(e.target.value) || 0), ry: Math.max(0, Number(e.target.value) || 0) })}
+              className="w-12 rounded border border-gray-200 px-1 py-0.5 text-right tabular-nums" />
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-1.5">
+            {corners.map(([label, i]) => (
+              <label key={i} className="flex items-center gap-1 rounded border border-gray-200 px-1.5 py-0.5" title={label}>
+                <span
+                  className={`h-2.5 w-2.5 shrink-0 border-gray-400 ${
+                    i === 0 ? 'border-t-2 border-l-2 rounded-tl' : i === 1 ? 'border-t-2 border-r-2 rounded-tr'
+                      : i === 2 ? 'border-b-2 border-r-2 rounded-br' : 'border-b-2 border-l-2 rounded-bl'}`}
+                />
+                <input type="number" min={0} value={Math.round(radii[i])}
+                  onChange={(e) => setCorner(i, Number(e.target.value))}
+                  className="w-full min-w-0 bg-transparent text-right tabular-nums outline-none" />
+              </label>
+            ))}
+          </div>
+        )}
+      </div>
+    )
+  }
 
   const opacityPanel = () => active && (
     <label className="flex items-center justify-between gap-2 text-xs text-gray-600">
