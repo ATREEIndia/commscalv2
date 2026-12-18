@@ -3,7 +3,7 @@ export const DESCRIPTION_EDIT_PROMPT = 'proofread this text for a newsletter. De
 
 // When the item has a link, the newsletter shows "Read More" and cuts the
 // description at READ_MORE_MAX_CHARS (see NewsletterCard in app/genwtw/page.tsx).
-export const READ_MORE_MAX_CHARS = 280
+export const READ_MORE_MAX_CHARS = 275
 export const READ_MORE_RULE =
   `This item has a "Read More" link, so the edited text must be under ${READ_MORE_MAX_CHARS} characters in total, including spaces and punctuation.`
 

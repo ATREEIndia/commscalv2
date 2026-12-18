@@ -71,6 +71,9 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
         const suggested = getAiView() && aiPair?.maxChars
             ? aiPair.maxChars
             : hasReadMore() ? READ_MORE_MAX_CHARS : charCount(description)
+        // A new edit always starts from the user's own text, never the AI's: show the
+        // original in the box now, so it's clear what will be edited.
+        if (aiPair && getAiView() === 'edited') setDescription(aiPair.original)
         setAiAskMax(String(suggested))
     }
 
@@ -1248,7 +1251,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
                     {aiPair && getAiView() && !aiBusy && (
                         <div className='mt-1 mx-2 flex items-center justify-between gap-2 flex-wrap text-xs bg-violet-50 border border-violet-200 text-violet-800 rounded-lg px-2 py-1'>
                             <span>
-                                {getAiView() === 'edited' ? 'Showing the AI-edited version. Review it before saving.' : 'Showing your original. The AI version is kept.'}
+                                {getAiView() === 'edited' ? 'Showing the AI-edited version.' : 'Showing your original. The AI version is kept.'}
                             </span>
                             <div className='flex rounded-md border border-violet-200 overflow-hidden' role='group' aria-label='Description version'>
                                 <button
