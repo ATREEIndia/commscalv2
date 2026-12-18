@@ -3,10 +3,11 @@
 // Changes preview live; each burst of changes becomes one undo step.
 
 import { useEffect, useRef, useState } from 'react'
-import type { Canvas, FabricImage } from 'fabric'
+import type { Canvas, FabricImage, FabricObject } from 'fabric'
+import ColorInput from './ColorInput'
 import {
-  ADJUST_DEFAULTS, PhotoAdjust, curveTable, getAdjust, isLinearCurve,
-  type AdjustValues, type CurveChannel, type CurvePoint, type GradeWheel,
+  ADJUST_DEFAULTS, OVERLAY_MODES, PhotoAdjust, curveTable, getAdjust, isLinearCurve,
+  type AdjustValues, type CurveChannel, type CurvePoint, type GradeWheel, type OverlayMode,
 } from './photoAdjust'
 
 const keys = new WeakMap<object, number>()
@@ -19,9 +20,13 @@ export const objectKey = (o: object) => {
 
 const COMMIT_MS = 400
 
-type Props = { image: FabricImage; canvas: Canvas; onChange: () => void }
+type Props = {
+  image: FabricImage; canvas: Canvas; onChange: () => void
+  /** What the stroke goes on: the image's frame when it is clipped to a shape, else the image */
+  strokeTarget?: FabricObject
+}
 
-export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
+export default function ImageAdjustPanel({ image, canvas, onChange, strokeTarget = image }: Props) {
   const [v, setV] = useState<AdjustValues>(() => getAdjust(image)?.values() ?? ADJUST_DEFAULTS)
   const frame = useRef(0)
   const commit = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -54,6 +59,38 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
   }
   const set = <K extends keyof AdjustValues>(k: K, val: AdjustValues[K]) => apply({ ...v, [k]: val })
 
+  // ── Stroke: an outline following the image's visible pixels (imageOutline.ts),
+  // or, for an image clipped to a shape, a border along its frame ──
+  const onImage = strokeTarget === image
+  const [stroke, setStrokeState] = useState(() => {
+    const s = strokeTarget.stroke
+    const legacy = typeof s === 'string' && s ? { color: s, width: strokeTarget.strokeWidth ?? 0 } : null
+    if (onImage) {
+      // images stroked by the earlier rectangle border show it here, and turn into an outline when changed
+      return image.outlineWidth
+        ? { color: image.outlineColor || '#ffffff', width: image.outlineWidth }
+        : legacy ?? { color: '#ffffff', width: 0 }
+    }
+    return legacy ?? { color: '#ffffff', width: 0 }
+  })
+  const setStroke = (next: { color: string; width: number }) => {
+    setStrokeState(next)
+    if (onImage) {
+      image.set({ outlineWidth: next.width, outlineColor: next.color, stroke: null, strokeWidth: 0, dirty: true })
+    } else {
+      strokeTarget.set({
+        stroke: next.width > 0 ? next.color : null,
+        strokeWidth: next.width,
+        // a frame box with separate side widths goes back to one width
+        ...((strokeTarget as { borders?: unknown }).borders ? { borders: undefined } : {}),
+      })
+    }
+    strokeTarget.setCoords()
+    canvas.requestRenderAll()
+    if (commit.current) clearTimeout(commit.current)
+    commit.current = setTimeout(() => { commit.current = null; onChangeRef.current() }, COMMIT_MS)
+  }
+
   // all sections start closed; only one is open at a time
   const [openSection, setOpenSection] = useState<string | null>(null)
   const section = (key: string) => ({
@@ -70,7 +107,7 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
   )
 
   return (
-    <div className="space-y-1 border-t border-gray-100 pt-2 hidden ">
+    <div className="space-y-1 border-t border-gray-100 pt-2  ">
       <div className="flex items-center justify-between">
         <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Adjust image</span>
         {changed && (
@@ -105,6 +142,53 @@ export default function ImageAdjustPanel({ image, canvas, onChange }: Props) {
           <Wheel label="Highlights" value={v.gradeHighlights} onChange={(w) => set('gradeHighlights', w)} onReset={() => set('gradeHighlights', ADJUST_DEFAULTS.gradeHighlights)} />
         </div>
         <p className="text-[10px] text-gray-400 leading-snug">Drag in a wheel to tint that range. Double-click to reset.</p>
+      </Section>
+
+      <Section {...section('effects')} title="Effects">
+        <label className="flex items-center justify-between text-[11px] text-gray-600 cursor-pointer">
+          Black &amp; white
+          <input type="checkbox" checked={v.bw} onChange={(e) => set('bw', e.target.checked)} className="accent-blue-600" />
+        </label>
+        <div className="space-y-1.5 pt-1 border-t border-gray-100">
+          <span className="block text-[11px] text-gray-600">Colour overlay</span>
+          <div className="flex items-center gap-1">
+            <label className="relative w-7 h-6 rounded border border-gray-200 overflow-hidden cursor-pointer flex-shrink-0" title="Overlay colour">
+              <span className="absolute inset-0" style={{ background: v.overlayColor }} />
+              <input
+                type="color" value={v.overlayColor}
+                onChange={(e) => apply({ ...v, overlayColor: e.target.value, overlayAmount: v.overlayAmount || 50 })}
+                className="absolute inset-0 opacity-0 cursor-pointer" aria-label="Overlay colour"
+              />
+            </label>
+            <select
+              value={v.overlayMode}
+              onChange={(e) => set('overlayMode', e.target.value as OverlayMode)}
+              className="flex-1 text-[11px] border border-gray-200 rounded px-1 py-0.5 bg-white"
+              aria-label="Overlay blend mode"
+            >
+              {OVERLAY_MODES.map((m) => <option key={m.k} value={m.k}>{m.label}</option>)}
+            </select>
+          </div>
+          <Slider
+            label="Amount" value={v.overlayAmount} min={0} max={100} step={1}
+            track={`linear-gradient(to right, #e5e7eb, ${v.overlayColor})`}
+            onChange={(x) => set('overlayAmount', x)} onReset={() => set('overlayAmount', 0)}
+          />
+        </div>
+      </Section>
+
+      <Section {...section('stroke')} title="Stroke">
+        <ColorInput label="Stroke" value={stroke.color} fallback="#ffffff"
+          onChange={(color) => setStroke({ color, width: stroke.width || 4 })} />
+        <Slider
+          label="Width" value={stroke.width} min={0} max={60} step={1}
+          onChange={(width) => setStroke({ ...stroke, width })} onReset={() => setStroke({ ...stroke, width: 0 })}
+        />
+        <p className="text-[10px] text-gray-400 leading-snug">
+          {onImage
+            ? 'Outlines the visible part of the image, so cut-outs get an outline of their shape.'
+            : 'Drawn along the frame’s shape.'}
+        </p>
       </Section>
     </div>
   )

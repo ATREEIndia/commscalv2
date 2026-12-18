@@ -2,7 +2,8 @@
 //
 // Everything runs in a single pass, in this order:
 //   exposure + white balance (in linear light) → highlights / shadows / whites /
-//   blacks → contrast → curves → vibrance / saturation → colour grading.
+//   blacks → contrast → curves → vibrance / saturation → black & white →
+//   colour grading → colour overlay.
 // The same maths runs in WebGL (the usual path) and in plain JS (fallback), so
 // the editor, thumbnails and exported slides all match.
 //
@@ -17,6 +18,15 @@ export type CurveChannel = 'rgb' | 'r' | 'g' | 'b'
 export type Curves = Record<CurveChannel, CurvePoint[]>
 
 export type GradeWheel = { hue: number; amount: number } // hue 0..360, amount 0..100
+
+export type OverlayMode = 'normal' | 'multiply' | 'screen' | 'overlay' | 'color'
+export const OVERLAY_MODES: { k: OverlayMode; label: string }[] = [
+  { k: 'normal', label: 'Normal' },
+  { k: 'multiply', label: 'Multiply' },
+  { k: 'screen', label: 'Screen' },
+  { k: 'overlay', label: 'Overlay' },
+  { k: 'color', label: 'Colour' },
+]
 
 export type AdjustValues = {
   /** stops, -3..3 */
@@ -35,6 +45,13 @@ export type AdjustValues = {
   gradeShadows: GradeWheel
   gradeMidtones: GradeWheel
   gradeHighlights: GradeWheel
+  /** black & white */
+  bw: boolean
+  /** "#rrggbb" */
+  overlayColor: string
+  /** 0..100 */
+  overlayAmount: number
+  overlayMode: OverlayMode
 }
 
 const LINE: CurvePoint[] = [[0, 0], [1, 1]]
@@ -46,7 +63,22 @@ export const ADJUST_DEFAULTS: AdjustValues = {
   gradeShadows: { hue: 220, amount: 0 },
   gradeMidtones: { hue: 40, amount: 0 },
   gradeHighlights: { hue: 40, amount: 0 },
+  bw: false,
+  overlayColor: '#7c3aed',
+  overlayAmount: 0,
+  overlayMode: 'normal',
 }
+
+/** "#rgb" / "#rrggbb" → 0..1 channels (black if unreadable). */
+function hexRgb(hex: string): [number, number, number] {
+  let h = String(hex ?? '').replace('#', '')
+  if (h.length === 3) h = h.split('').map((c) => c + c).join('')
+  const n = parseInt(h.slice(0, 6), 16)
+  if (h.length < 6 || Number.isNaN(n)) return [0, 0, 0]
+  return [((n >> 16) & 255) / 255, ((n >> 8) & 255) / 255, (n & 255) / 255]
+}
+
+const MODE_INDEX: Record<OverlayMode, number> = { normal: 0, multiply: 1, screen: 2, overlay: 3, color: 4 }
 
 export const isLinearCurve = (pts: CurvePoint[]) =>
   pts.every(([x, y]) => Math.abs(x - y) < 1e-4)
@@ -143,6 +175,10 @@ function params(v: AdjustValues) {
     gM: gradeOffset(v.gradeMidtones),
     gH: gradeOffset(v.gradeHighlights),
     useCurves: !(['rgb', 'r', 'g', 'b'] as CurveChannel[]).every((k) => isLinearCurve(v.curves[k])),
+    bw: v.bw ? 1 : 0,
+    overlay: hexRgb(v.overlayColor),
+    overlayAmount: Math.min(1, Math.max(0, (v.overlayAmount || 0) / 100)),
+    overlayMode: MODE_INDEX[v.overlayMode] ?? 0,
   }
 }
 
@@ -165,7 +201,19 @@ const fragmentSource = `
   uniform vec3 uGradeM;
   uniform vec3 uGradeH;
   uniform float uUseCurves;
+  uniform float uBW;
+  uniform vec3 uOverlay;
+  uniform float uOverlayAmt;
+  uniform float uOverlayMode;
   const vec3 LUMA = vec3(0.2126, 0.7152, 0.0722);
+
+  vec3 blend(vec3 b, vec3 o, float mode) {
+    if (mode < 0.5) return o;
+    if (mode < 1.5) return b * o;
+    if (mode < 2.5) return 1.0 - (1.0 - b) * (1.0 - o);
+    if (mode < 3.5) return mix(2.0 * b * o, 1.0 - 2.0 * (1.0 - b) * (1.0 - o), step(0.5, b));
+    return clamp(o + (dot(b, LUMA) - dot(o, LUMA)), 0.0, 1.0); // colour: overlay hue, image brightness
+  }
 
   float lutAt(float v, int ch) {
     vec4 s = texture2D(uLut, vec2((clamp(v, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5));
@@ -200,12 +248,19 @@ const fragmentSource = `
     c = mix(vec3(L), c, 1.0 + uVibrance * (1.0 - sat));
     c = mix(vec3(L), c, 1.0 + uSaturation);
 
+    // black & white
+    if (uBW > 0.5) c = vec3(clamp(dot(c, LUMA), 0.0, 1.0));
+
     // colour grading by tone
     L = clamp(dot(c, LUMA), 0.0, 1.0);
     float ws = 1.0 - smoothstep(0.0, 0.5, L);
     float wh = smoothstep(0.5, 1.0, L);
     float wm = clamp(1.0 - ws - wh, 0.0, 1.0);
     c += uGradeS * ws + uGradeM * wm + uGradeH * wh;
+    c = clamp(c, 0.0, 1.0);
+
+    // colour overlay
+    if (uOverlayAmt > 0.0) c = mix(c, blend(c, uOverlay, uOverlayMode), uOverlayAmt);
 
     gl_FragColor = vec4(clamp(c, 0.0, 1.0), color.a);
   }`
@@ -221,12 +276,31 @@ const smooth = (a: number, b: number, x: number) => {
   return t * t * (3 - 2 * t)
 }
 
+/** The shader's blend(), for the plain-JS path. */
+function blend2d(r: number, g: number, b: number, o: [number, number, number], mode: number): [number, number, number] {
+  const [or, og, ob] = o
+  switch (mode) {
+    case 1: return [r * or, g * og, b * ob]
+    case 2: return [1 - (1 - r) * (1 - or), 1 - (1 - g) * (1 - og), 1 - (1 - b) * (1 - ob)]
+    case 3: {
+      const ov = (x: number, y: number) => (x < 0.5 ? 2 * x * y : 1 - 2 * (1 - x) * (1 - y))
+      return [ov(r, or), ov(g, og), ov(b, ob)]
+    }
+    case 4: {
+      const d = (r * LUMA_R + g * LUMA_G + b * LUMA_B) - (or * LUMA_R + og * LUMA_G + ob * LUMA_B)
+      return [clamp01(or + d), clamp01(og + d), clamp01(ob + d)]
+    }
+    default: return [or, og, ob]
+  }
+}
+
 export class PhotoAdjust extends filters.BaseFilter<'PhotoAdjust', AdjustValues> {
   static type = 'PhotoAdjust'
   static defaults = ADJUST_DEFAULTS as unknown as Record<string, unknown>
   static uniformLocations = [
     'uLut', 'uGain', 'uHighlights', 'uShadows', 'uWhites', 'uBlacks', 'uContrast',
     'uVibrance', 'uSaturation', 'uGradeS', 'uGradeM', 'uGradeH', 'uUseCurves',
+    'uBW', 'uOverlay', 'uOverlayAmt', 'uOverlayMode',
   ]
 
   declare exposure: number
@@ -243,10 +317,15 @@ export class PhotoAdjust extends filters.BaseFilter<'PhotoAdjust', AdjustValues>
   declare gradeShadows: GradeWheel
   declare gradeMidtones: GradeWheel
   declare gradeHighlights: GradeWheel
+  declare bw: boolean
+  declare overlayColor: string
+  declare overlayAmount: number
+  declare overlayMode: OverlayMode
 
   values(): AdjustValues {
     const o = {} as Record<string, unknown>
-    for (const k of Object.keys(ADJUST_DEFAULTS)) o[k] = (this as unknown as Record<string, unknown>)[k]
+    // filters saved before a setting existed fall back to its default
+    for (const [k, d] of Object.entries(ADJUST_DEFAULTS)) o[k] = (this as unknown as Record<string, unknown>)[k] ?? d
     return o as AdjustValues
   }
 
@@ -259,6 +338,7 @@ export class PhotoAdjust extends filters.BaseFilter<'PhotoAdjust', AdjustValues>
       && v.whites === 0 && v.blacks === 0 && v.temperature === 0 && v.tint === 0
       && v.vibrance === 0 && v.saturation === 0 && !p.useCurves
       && !v.gradeShadows.amount && !v.gradeMidtones.amount && !v.gradeHighlights.amount
+      && !v.bw && !v.overlayAmount
   }
 
   applyToWebGL(options: TWebGLPipelineState) {
@@ -292,6 +372,10 @@ export class PhotoAdjust extends filters.BaseFilter<'PhotoAdjust', AdjustValues>
     gl.uniform3fv(u.uGradeM, p.gM)
     gl.uniform3fv(u.uGradeH, p.gH)
     gl.uniform1f(u.uUseCurves, p.useCurves ? 1 : 0)
+    gl.uniform1f(u.uBW, p.bw)
+    gl.uniform3fv(u.uOverlay, p.overlay)
+    gl.uniform1f(u.uOverlayAmt, p.overlayAmount)
+    gl.uniform1f(u.uOverlayMode, p.overlayMode)
   }
 
   applyTo2d({ imageData: { data } }: T2DPipelineState) {
@@ -331,13 +415,22 @@ export class PhotoAdjust extends filters.BaseFilter<'PhotoAdjust', AdjustValues>
       const fs = 1 + p.saturation
       r = L + (r - L) * fs; g = L + (g - L) * fs; b = L + (b - L) * fs
 
+      if (p.bw) { r = g = b = clamp01(r * LUMA_R + g * LUMA_G + b * LUMA_B) }
+
       L = clamp01(r * LUMA_R + g * LUMA_G + b * LUMA_B)
       const ws = 1 - smooth(0, 0.5, L)
       const wh = smooth(0.5, 1, L)
       const wm = clamp01(1 - ws - wh)
-      r += p.gS[0] * ws + p.gM[0] * wm + p.gH[0] * wh
-      g += p.gS[1] * ws + p.gM[1] * wm + p.gH[1] * wh
-      b += p.gS[2] * ws + p.gM[2] * wm + p.gH[2] * wh
+      r = clamp01(r + p.gS[0] * ws + p.gM[0] * wm + p.gH[0] * wh)
+      g = clamp01(g + p.gS[1] * ws + p.gM[1] * wm + p.gH[1] * wh)
+      b = clamp01(b + p.gS[2] * ws + p.gM[2] * wm + p.gH[2] * wh)
+
+      if (p.overlayAmount > 0) {
+        const [br, bg, bb] = blend2d(r, g, b, p.overlay, p.overlayMode)
+        r += (br - r) * p.overlayAmount
+        g += (bg - g) * p.overlayAmount
+        b += (bb - b) * p.overlayAmount
+      }
 
       data[i] = clamp01(r) * 255
       data[i + 1] = clamp01(g) * 255

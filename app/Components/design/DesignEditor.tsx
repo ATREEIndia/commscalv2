@@ -39,6 +39,8 @@ import './photoAdjust'
 // lets boxes have a radius per corner and a border width per side (saved as `radii` / `borders`)
 import type { Borders, Radii } from './cornerRadii'
 import './cornerRadii'
+// outline stroke around an image's visible pixels (saved as `outlineWidth` / `outlineColor`)
+import './imageOutline'
 import ImageAdjustPanel, { objectKey } from './ImageAdjustPanel'
 import TemplatesPanel from './TemplatesPanel'
 
@@ -2459,7 +2461,11 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   )
 
   const adjustPanel = () => isImage && c && (
-    <ImageAdjustPanel key={objectKey(active)} image={active as FabricImage} canvas={c} onChange={changed} />
+    <ImageAdjustPanel
+      key={objectKey(active)} image={active as FabricImage} canvas={c} onChange={changed}
+      // a clipped image's stroke follows its frame's shape (the image itself is clipped away there)
+      strokeTarget={(active.clipPath && frameOfImage(c, active)) || active}
+    />
   )
 
   const angle = normAngle(active?.angle ?? 0)
