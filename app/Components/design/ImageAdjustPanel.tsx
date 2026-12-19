@@ -135,14 +135,14 @@ export default function ImageAdjustPanel({ image, canvas, onChange, strokeTarget
         <CurvesEditor curves={v.curves} onChange={(curves) => set('curves', curves)} />
       </Section>
 
-      <Section {...section('grading')} title="Colour grading">
+      {/* <Section {...section('grading')} title="Colour grading">
         <div className="flex justify-between">
           <Wheel label="Shadows" value={v.gradeShadows} onChange={(w) => set('gradeShadows', w)} onReset={() => set('gradeShadows', ADJUST_DEFAULTS.gradeShadows)} />
           <Wheel label="Midtones" value={v.gradeMidtones} onChange={(w) => set('gradeMidtones', w)} onReset={() => set('gradeMidtones', ADJUST_DEFAULTS.gradeMidtones)} />
           <Wheel label="Highlights" value={v.gradeHighlights} onChange={(w) => set('gradeHighlights', w)} onReset={() => set('gradeHighlights', ADJUST_DEFAULTS.gradeHighlights)} />
         </div>
         <p className="text-[10px] text-gray-400 leading-snug">Drag in a wheel to tint that range. Double-click to reset.</p>
-      </Section>
+      </Section> */}
 
       <Section {...section('effects')} title="Effects">
         <label className="flex items-center justify-between text-[11px] text-gray-600 cursor-pointer">

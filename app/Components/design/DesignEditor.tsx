@@ -508,6 +508,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
   })
   const [saveState, setSaveState] = useState<{ state: 'idle' | 'saving' | 'saved' | 'error'; at?: Date }>({ state: 'idle' })
   const saveChain = useRef<Promise<void>>(Promise.resolve())
+  /** Slide export progress, shown in the middle of the screen */
+  const [progress, setProgress] = useState<{ done: number; total: number; label: string } | null>(null)
   /** Page to open once the canvas exists */
   const pendingOpen = useRef<string | null>(null)
 
@@ -703,6 +705,48 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     suppressRef.current = false
   }, [])
 
+  /** One load per page, shared by opening it and the background loader. */
+  const loadingRef = useRef(new Map<string, Promise<CanvasJson | null>>())
+  const loadPageJson = useCallback((id: string): Promise<CanvasJson | null> => {
+    const page = pagesRef.current.find((p) => p.id === id)
+    if (!page) return Promise.resolve(null)
+    if (page.json) return Promise.resolve(page.json)
+    let job = loadingRef.current.get(id)
+    if (!job) {
+      job = (async () => {
+        const json = await fromStoredJson(page.stored, await idToken())
+        // keep whatever got there first (the page may have been opened and edited meanwhile)
+        setPages((ps) => ps.map((p) => (p.id === id && !p.json ? { ...p, json } : p)))
+        return pagesRef.current.find((p) => p.id === id)?.json ?? json
+      })()
+      loadingRef.current.set(id, job)
+      job.catch(() => loadingRef.current.delete(id))
+    }
+    return job
+  }, [setPages])
+
+  /**
+   * Loads every page and draws thumbnails for those without one, in page order.
+   * Pages that fail are left to load when opened. Resolves when all are done.
+   */
+  const allLoadedRef = useRef<Promise<void> | null>(null)
+  const loadAllPages = useCallback(() => {
+    allLoadedRef.current ??= (async () => {
+      for (const { id } of [...pagesRef.current]) {
+        try {
+          const json = await loadPageJson(id)
+          const p = pagesRef.current.find((x) => x.id === id)
+          if (!json || !p || p.thumb || id === currentRef.current) continue
+          const thumb = await renderThumb(p.width, p.height, json, THUMB_W)
+          setPages((ps) => ps.map((x) => (x.id === id && !x.thumb ? { ...x, thumb } : x)))
+        } catch (e) {
+          console.warn('Background page load failed:', id, e)
+        }
+      }
+    })().finally(() => { allLoadedRef.current = null })
+    return allLoadedRef.current
+  }, [loadPageJson, setPages])
+
   const openPage = useCallback(async (id: string, { stash = true } = {}) => {
     const c = canvasRef.current
     if (!c || id === currentRef.current) return
@@ -714,8 +758,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     try {
       if (!page.json) {
         setBusy('Loading page…Please wait.')
-        const json = await fromStoredJson(page.stored, await idToken())
-        setPages((ps) => ps.map((p) => (p.id === id ? { ...p, json } : p)))
+        const json = await loadPageJson(id)
+        if (!json) return
         page = { ...page, json }
       }
       if (seq !== openSeq.current) return
@@ -735,7 +779,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     } finally {
       setBusy('')
     }
-  }, [fit, resetHistory, setPages, stashCurrent, dropCrop])
+  }, [fit, resetHistory, loadPageJson, stashCurrent, dropCrop])
 
   // ── Create the fabric canvas ────────────────────────────────────────────────
   useEffect(() => {
@@ -1001,7 +1045,8 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     if (pendingOpen.current) {
       const id = pendingOpen.current
       pendingOpen.current = null
-      openPage(id, { stash: false })
+      // the first page opens first; the rest load behind it, so switching pages is instant
+      openPage(id, { stash: false }).then(() => loadAllPages())
     }
     return () => {
       ro.disconnect()
@@ -1859,13 +1904,14 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
    * Saves run one after another (auto-save and the buttons never overlap).
    * silent = auto-save: draft only, no notices, shown in the top-bar status.
    */
-  const save = (updateSlides: boolean, silent = false) => {
+  /** updateSlides: false = draft only; 'current' / 'all' = also export the edited page(s) as slides. */
+  const save = (updateSlides: false | 'current' | 'all', silent = false) => {
     const run = saveChain.current.then(() => doSave(updateSlides, silent))
     saveChain.current = run.catch(() => {})
     return run
   }
 
-  const doSave = async (updateSlides: boolean, silent: boolean) => {
+  const doSave = async (updateSlides: false | 'current' | 'all', silent: boolean) => {
     if (!post || !user) return
     stashCurrent()
     const before = pagesRef.current
@@ -1877,17 +1923,26 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
     setSaveState({ state: 'saving' })
     try {
       const list = pagesRef.current
-      const toExport = updateSlides ? list.filter((p) => p.dirtySlide && p.json) : []
+      // only edited pages are exported (a page that hasn't loaded can't have been edited)
+      const toExport = !updateSlides ? []
+        : list.filter((p) => p.dirtySlide && p.json && (updateSlides === 'all' || p.id === currentRef.current))
       const exported = new Map<string, string>()
       const slug = slugify(post.title)
+      // each slide is two steps (draw, upload), then one for saving
+      const steps = toExport.length * 2 + 1
+      const showProgress = !silent && toExport.length > 0
       for (let n = 0; n < toExport.length; n++) {
         const p = toExport[n]
-        setBusy(`Exporting slide ${n + 1} of ${toExport.length}…`)
+        const what = `slide ${list.indexOf(p) + 1}${toExport.length > 1 ? ` (${n + 1} of ${toExport.length})` : ''}`
+        setBusy(`Exporting ${what}…`)
+        if (showProgress) setProgress({ done: n * 2, total: steps, label: `Drawing ${what}…` })
         const blob = await renderPage(p)
         const file = new File([blob], `${slug}_design_p${list.indexOf(p) + 1}_${Date.now()}.png`, { type: 'image/png' })
+        if (showProgress) setProgress({ done: n * 2 + 1, total: steps, label: `Uploading ${what}…` })
         exported.set(p.id, await uploadToPostFolder(file, postId, post.title))
       }
 
+      if (showProgress) setProgress({ done: steps - 1, total: steps, label: 'Saving to the post…' })
       if (!silent) setBusy('Saving…')
       const replacedSlides: number[] = []
       let reordered = false
@@ -1987,7 +2042,9 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         })
         setNotice(`Saved. Updated ${label} on the post.`)
       } else if (updateSlides) {
-        setNotice('Saved. No slides needed updating.')
+        setNotice(updateSlides === 'current'
+          ? 'Saved. This page has no changes, so its slide was not updated.'
+          : 'Saved. No slides needed updating.')
       }
     } catch (e) {
       console.error('design save failed:', e)
@@ -1995,6 +2052,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
       if (!silent) setNotice(e instanceof Error ? e.message : 'Save failed')
     } finally {
       if (!silent) setBusy('')
+      setProgress(null)
     }
   }
 
@@ -2615,14 +2673,24 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
         >
           Save draft
         </button>
-        <button
-          onClick={() => save(true)}
-          disabled={!!busy}
-          className="text-xs bg-blue-600 text-white px-3 py-1.5 rounded-lg hover:bg-blue-700 disabled:opacity-50"
-          title="Export changed pages and attach them to the post's slides"
-        >
-          Save &amp; update slides{anyDirty ? ' •' : ''}
-        </button>
+        <div className="flex rounded-lg overflow-hidden">
+          {/* <button
+            onClick={() => save('current')}
+            disabled={!!busy}
+            className="text-xs bg-blue-600 text-white px-3 py-1.5 hover:bg-blue-700 disabled:opacity-50"
+            title="Save, and export this page as its slide if it has been edited"
+          >
+            Update this slide{current?.dirtySlide ? ' •' : ''}
+          </button> */}
+          <button
+            onClick={() => save('all')}
+            disabled={!!busy}
+            className="text-xs bg-blue-700 text-white px-3 py-1.5 border-l border-blue-500 hover:bg-blue-800 disabled:opacity-50"
+            title="Save, and export every edited page as its slide"
+          >
+            Update slides{anyDirty ? ` (${pages.filter((p) => p.dirtySlide).length})` : ''}
+          </button>
+        </div>
         <button
           onClick={() => setShowComments((v) => !v)}
           className={toggle(showComments)}
@@ -2631,6 +2699,27 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
           <MessageSquare size={16} />
         </button>
       </header>
+
+      {progress && (
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/30" role="dialog" aria-modal="true" aria-label="Exporting slides">
+          <div className="w-80 rounded-xl bg-white p-5 shadow-xl space-y-3">
+            <div className="flex items-baseline justify-between text-sm">
+              <span className="font-medium text-gray-800">Updating slides</span>
+              <span className="tabular-nums text-xs text-gray-500">{Math.round((progress.done / progress.total) * 100)}%</span>
+            </div>
+            <div
+              className="h-2 w-full overflow-hidden rounded-full bg-gray-100"
+              role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done}
+            >
+              <div
+                className="h-full rounded-full bg-blue-600 transition-[width] duration-300"
+                style={{ width: `${Math.max(4, (progress.done / progress.total) * 100)}%` }}
+              />
+            </div>
+            <p className="text-xs text-gray-500">{progress.label}</p>
+          </div>
+        </div>
+      )}
 
       {(busy || notice) && (
         <div className={`px-4 py-1.5 text-xs flex items-center gap-3 flex-shrink-0
