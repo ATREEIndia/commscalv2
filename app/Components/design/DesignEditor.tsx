@@ -2694,7 +2694,7 @@ export default function DesignEditor({ postId, slide }: { postId: string; slide?
               <button className={toolBtn} onClick={addRect}><Square size={16} />Box</button>
               <button className={toolBtn} onClick={addCircle}><CircleIcon size={16} />Circle</button>
               <button className={toolBtn} onClick={addLine}><Minus size={16} />Line</button>
-              {/* <button className={toolBtn} onClick={addGradient}><Blend size={16} />Gradient</button> */}
+              <button className={toolBtn} onClick={addGradient}><Blend size={16} />Gradient</button>
             </div>
             <input
               ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden"
