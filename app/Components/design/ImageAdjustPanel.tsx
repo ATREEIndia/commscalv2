@@ -107,7 +107,7 @@ export default function ImageAdjustPanel({ image, canvas, onChange, strokeTarget
   )
 
   return (
-    <div className="space-y-1 border-t border-gray-100 pt-2 hidden ">
+    <div className="space-y-1 border-t border-gray-100 pt-2">
       <div className="flex items-center justify-between">
         <span className="text-[10px] font-semibold uppercase tracking-wide text-gray-400">Adjust image</span>
         {changed && (
