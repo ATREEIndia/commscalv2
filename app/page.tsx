@@ -13,6 +13,8 @@ import Taskform from "./Components/Taskform";
 import Viewdata from "./Components/Viewdata";
 import { renderFormatted } from "../lib/richText";
 import { UserMyAppContext } from "./Context/MyAppContext";
+import { Mail, Users } from "lucide-react";
+import PendingTasksMailer from "./Components/PendingTasksMailer";
 
 // ─── Popup component for Overview Items ───────────────────────────────────────
 
@@ -138,6 +140,9 @@ function TasksPopup({
   onSelectTask,
   icon,
   accentColor,
+  canEmail = false,
+  nameOf = (e: string) => e,
+  emailSuggestions = [],
 }: {
   title: string;
   tasks: taskprobs[];
@@ -145,8 +150,13 @@ function TasksPopup({
   onSelectTask: (task: taskprobs) => void;
   icon: string;
   accentColor: string;
+  /** Admins can email the Pending / Overdue lists */
+  canEmail?: boolean;
+  nameOf?: (email: string) => string;
+  emailSuggestions?: string[];
 }) {
   const [search, setSearch] = useState("");
+  const [mailMode, setMailMode] = useState<"individual" | "group" | null>(null);
 
 
   const displayed = tasks.filter(
@@ -318,7 +328,25 @@ function TasksPopup({
         </div>
 
         {/* Footer */}
-        <div className="p-4 border-t border-gray-100 bg-gray-50 rounded-b-2xl">
+        <div className="p-4 border-t border-gray-100 bg-gray-50 rounded-b-2xl space-y-2">
+          {canEmail && tasks.length > 0 && (
+            <div className="flex flex-col sm:flex-row gap-2">
+              <button
+                onClick={() => setMailMode("individual")}
+                className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-indigo-600 text-white text-sm font-medium hover:bg-indigo-700 transition-colors"
+                title="Each assignee gets an email with only their own pending tasks"
+              >
+                <Mail className="w-4 h-4" /> Email each person
+              </button>
+              <button
+                onClick={() => setMailMode("group")}
+                className="flex-1 flex items-center justify-center gap-1.5 py-2 rounded-xl bg-white border border-indigo-200 text-indigo-700 text-sm font-medium hover:bg-indigo-50 transition-colors"
+                title="One email to chosen addresses with everyone's pending tasks"
+              >
+                <Users className="w-4 h-4" /> Group email
+              </button>
+            </div>
+          )}
           <button
             onClick={onClose}
             className="w-full py-2 rounded-xl bg-white border border-gray-200 text-sm text-gray-600 font-medium hover:bg-gray-100 transition-colors"
@@ -327,6 +355,12 @@ function TasksPopup({
           </button>
         </div>
       </div>
+      {mailMode && (
+        <PendingTasksMailer
+          mode={mailMode} tasks={tasks} title={title} nameOf={nameOf}
+          suggestions={emailSuggestions} onClose={() => setMailMode(null)}
+        />
+      )}
     </div>
   );
 }
@@ -521,7 +555,11 @@ export default function Home() {
       light: "bg-red-50", text: "text-red-600",
     },
   ];
-  const { user, loading, access } = UserMyAppContext()
+  const { user, loading, access, role } = UserMyAppContext()
+  // emailing pending tasks is for admins only
+  const isAdmin = !!user && role === "admin"
+  const nameOfEmail = (email: string) =>
+    users.find((u) => u.email === email)?.displayName || email.split("@")[0]
   // Task stats and the task list (guests: as the admin set it; registered users: always)
   const canViewTasks = access('dashboardTasks') !== 'none'
   const canEditTasks = access('dashboardTasks') === 'edit'
@@ -992,6 +1030,10 @@ export default function Home() {
             setTaskPopup(null);
             manageeditform(task);
           }}
+          // admins only, and only for the Pending and Overdue lists
+          canEmail={isAdmin && (taskPopup.title === "Pending" || taskPopup.title === "Overdue")}
+          nameOf={nameOfEmail}
+          emailSuggestions={user_email_list}
         />
       )}
 
