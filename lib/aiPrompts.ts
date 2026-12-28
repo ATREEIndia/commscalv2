@@ -16,5 +16,5 @@ export const maxCharsRule = (max: number) =>
 export const AI_EDIT_RULES = [
   'Return only the edited text: no preamble, notes, quotes or code fences.',
   'Keep the same language and meaning, and keep line breaks where they make sense.',
-  'Keep **bold** and *italic* markers around the same words; do not add any other formatting.',
+  'Keep *italic* markers around the same words; do not add any other formatting.',
 ].join(' ')
