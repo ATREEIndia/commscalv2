@@ -17,6 +17,7 @@ import { UserMyAppContext } from '../Context/MyAppContext';
 import { addedDate } from '../../lib/items';
 import { Calendar1, CalendarArrowDownIcon, CalendarArrowUpIcon, CalendarCheck, Database } from 'lucide-react';
 import { renderFormatted } from '../../lib/richText';
+import { trackItems } from '../../lib/itemHistory';
 
 
 const Page = () => {
@@ -201,7 +202,7 @@ const Page = () => {
                 const updates: Record<string, any> = {};
                 updates[`items/${key}/sm_status`] = status;
 
-                update(ref(db), updates)
+                trackItems([key], 'Changed SM status', () => update(ref(db), updates))
                     .then(() => {
                         //console.log('sm_status updated successfully!');
                         //get_from_db();
@@ -238,7 +239,7 @@ const Page = () => {
                 }
 
 
-                update(ref(db), updates)
+                trackItems([key], 'Changed WTW status', () => update(ref(db), updates))
                     .then(() => {
                         //console.log('wtw_status updated successfully!');
                         //get_from_db();

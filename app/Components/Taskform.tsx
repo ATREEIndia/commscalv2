@@ -7,6 +7,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
 import { format } from 'date-fns';
 import FormattedTextarea from './FormattedTextarea';
+import { trackItems } from '../../lib/itemHistory';
 
 type Props = {
 
@@ -172,7 +173,7 @@ const Taskform = ({ changeformvisibility, selectedEntry }: Props) => {
             return;
         }
         const dataRef = ref(db, '/items/' + selectedEntry.id);
-        set(dataRef, null)
+        trackItems([selectedEntry.id], 'Deleted', () => set(dataRef, null))
             .then(() => {
                 alert('Data deleted successfully!');
                 clearform();

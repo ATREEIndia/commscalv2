@@ -15,7 +15,9 @@ import ImageCropModal from './ImageCropModal';
 import FormattedTextarea from './FormattedTextarea';
 import { renderFormatted, stripFormatting } from '../../lib/richText';
 import { READ_MORE_MAX_CHARS } from '../../lib/aiPrompts';
-import { Sparkles } from 'lucide-react';
+import { History, Sparkles } from 'lucide-react';
+import { trackItems } from '../../lib/itemHistory';
+import ItemHistoryPopup from './ItemHistoryPopup';
 
 type Props = {
 
@@ -48,6 +50,9 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
     // ── AI edit of the description (registered users only, not guests) ──────────
     const canAiEdit = isRegUser && !isGuest
+    // the item's change history (registered users only, not guests)
+    const canSeeHistory = isRegUser && !isGuest
+    const [showHistory, setShowHistory] = useState(false)
     const [aiBusy, setAiBusy] = useState(false)
     // Both versions are kept so the user can switch between them freely.
     // maxChars: the target length the AI version was made for.
@@ -308,7 +313,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
         const assignees = [...assign_to]
 
-        return update(dataRef, updatePayload)
+        return trackItems([selectedEntry?.id], 'Edited', () => update(dataRef, updatePayload))
             .then(async () => {
                 //console.log('Data added successfully!');
                 await addToTask({ title, description, url, assigned_to: assignees, current_status: sm_status, createdon: new Date().toISOString().split('T')[0] })
@@ -325,7 +330,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
     const skipWtw = async () => {
         if (!isRegUser || !selectedEntry?.id) return
         try {
-            await update(ref(db, '/items/' + selectedEntry.id), { wtw_status: false })
+            await trackItems([selectedEntry.id], 'Skipped from WTW', () => update(ref(db, '/items/' + selectedEntry.id), { wtw_status: false }))
             SetWTWStatus(false)
             showToast ? showToast("Item skipped from WTW") : ""
             closeForm()
@@ -724,7 +729,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
         try {
             // Delete from Realtime Database first
-            await set(dataRef, null);
+            await trackItems([selectedEntry.id], 'Deleted', () => set(dataRef, null));
 
             // Delete linked task from Firestore (by title — primary link)
             try {
@@ -767,7 +772,7 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             return;
         }
         const dataRef = ref(db, '/items/' + selectedEntry.id);
-        set(dataRef, null)
+        trackItems([selectedEntry.id], 'Deleted', () => set(dataRef, null))
             .then(() => {
                 // alert('Data deleted successfully!');
                 delete_from_sheet(selectedEntry.title);
@@ -949,7 +954,21 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
             <div className='absolute top-0 left-0 bg-black opacity-15 w-full h-full' onClick={closeForm}></div>
 
             <div className='absolute w-[90%] max-h-[80%] p-4 flex flex-col z-30 bg-white rounded-lg shadow-lg m-4 overflow-y-scroll ' >
-                <h1 className='w-full text-xl font-semibold text-gray-700'>Edit Item </h1>
+                <div className='w-full flex items-center justify-between gap-2'>
+                    <h1 className='text-xl font-semibold text-gray-700'>Edit Item </h1>
+                    {/* who changed what, and when (registered users only) */}
+                    {canSeeHistory && selectedEntry?.id && (
+                        <button
+                            type='button'
+                            onClick={() => setShowHistory(true)}
+                            title='History: who edited this item and when'
+                            aria-label='Item history'
+                            className='flex items-center gap-1 rounded-lg px-2 py-1 text-xs text-gray-600 hover:bg-gray-100 hover:text-gray-900 cursor-pointer'
+                        >
+                            <History size={16} /> History
+                        </button>
+                    )}
+                </div>
 
                 {(selectedEntry?.addedBy || selectedEntry?.updatedBy) && (
                     <div className="w-full text-xs text-gray-500 border-b border-gray-100 pb-2 mb-3 flex flex-col gap-1">
@@ -1406,6 +1425,11 @@ const Editform = ({ changeformvisibility, selectedEntry, showToast, user, showSk
 
 
             </div>
+
+            {showHistory && canSeeHistory && selectedEntry?.id && (
+                <ItemHistoryPopup itemId={selectedEntry.id} itemTitle={selectedEntry.title} nameOf={(e: string) => users.find((u) => u.email === e)?.displayName || e}
+                    onClose={() => setShowHistory(false)} />
+            )}
 
             {smCalPrompt && (
                 <div className='fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/40' role='dialog' aria-modal='true' aria-labelledby='smcal-prompt-title'>

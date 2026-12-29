@@ -36,6 +36,7 @@ import ImageSlotList from './ImageSlotList'
 import PostDetailLightbox from './PostDetailLightbox'
 import EmailChipInput, { isValidEmail } from './EmailChipInput'
 import InstaLinksForm from './InstaLinksForm'
+import { trackItems } from '../../lib/itemHistory'
 import { UserMyAppContext } from '../Context/MyAppContext'
 
 // ── Status config ──────────────────────────────────────────────────────────────
@@ -98,7 +99,7 @@ async function updateRtdbItem(taskId: string, data: Record<string, unknown>) {
   try {
     const itemRef = await findRtdbItemRef(taskId)
     if (!itemRef) return
-    await update(itemRef, data)
+    await trackItems([itemRef.key], 'Updated from SM Cal', () => update(itemRef, data))
   } catch (error) {
     console.error(error)
   }
@@ -923,13 +924,13 @@ export default function PostDetail({ postId, user, onClose }: Props) {
         current_status: 'Posted',
         completed_by: Array.from(new Set([...completedBy, ...doneBy])),
       })
-      if (itemRef) await update(itemRef, { sm_status: 'Posted' })
+      if (itemRef) await trackItems([itemRef.key], 'Marked posted in SM Cal', () => update(itemRef, { sm_status: 'Posted' }))
     } else {
       await updateDoc(taskRef, {
         current_status: 'Working',
         completed_by: completedBy.filter((e) => !doneBy.includes(e)),
       })
-      if (itemRef) await update(itemRef, { sm_status: 'Working' })
+      if (itemRef) await trackItems([itemRef.key], 'Status changed in SM Cal', () => update(itemRef, { sm_status: 'Working' }))
     }
   }
 
@@ -966,7 +967,8 @@ export default function PostDetail({ postId, user, onClose }: Props) {
         const itemRef = ref(db, `items/${taskId}`)
         if ((await get(itemRef).catch(() => null))?.exists()) {
           // null removes smPostId in Realtime DB
-          await update(itemRef, { assigned_to: '', sm_status: 'No Post', smPostId: null }).catch(console.error)
+          await trackItems([taskId], 'SM Cal post deleted', () => update(itemRef, { assigned_to: '', sm_status: 'No Post', smPostId: null }))
+            .catch(console.error)
         }
       }
     }

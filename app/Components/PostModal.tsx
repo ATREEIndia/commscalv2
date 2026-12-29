@@ -15,6 +15,7 @@ import { IST } from '../../lib/dayjs'
 import ImageSlotList from './ImageSlotList'
 import { useUsers } from '../constants'
 import { notify } from '../../lib/notifications'
+import { trackItems } from '../../lib/itemHistory'
 
 interface CurrentUser {
   uid: string
@@ -124,7 +125,7 @@ export default function PostModal({ user, prefilledDate, onClose, taskPrefill }:
 
         if (taskPrefill.taskId) {
           const itemRef = ref(db, `/items/${taskPrefill.taskId}`)
-          await update(itemRef, { smPostId: postId })
+          await trackItems([taskPrefill.taskId], 'SM Cal post created', () => update(itemRef, { smPostId: postId }))
           console.log("sm post id :"+postId)
         }
 

@@ -9,6 +9,7 @@ import { submitToSheet } from '../Posttosheet';
 import TagInput from './TagInput';
 import ImageCropModal from './ImageCropModal';
 import FormattedTextarea from './FormattedTextarea';
+import { logItemCreated } from '../../lib/itemHistory';
 
 
 interface UploadResponse {
@@ -244,7 +245,7 @@ const Dataform = ({ changeformvisibility, showToast, user, items = [] }: Props) 
     const add_to_db = ({ date, createdon, title, smdoc, description, category, platform, url, img_url, sm_status, mention, website_status, remarks, tags }: itemprobes) => {
         const dataRef = ref(db, '/items/');
         const newdataRef = push(dataRef);
-        set(newdataRef, {
+        const data = {
             date: date,
             createdon: createdon,
             title: title,
@@ -261,8 +262,10 @@ const Dataform = ({ changeformvisibility, showToast, user, items = [] }: Props) 
             addedBy: auth.currentUser?.email ?? "",
             addedAt: Date.now(),
             tags: tags,
-        })
+        }
+        set(newdataRef, data)
             .then(() => {
+                logItemCreated(newdataRef.key, data)
                 //console.log('Data added successfully!');
                 showToast ? showToast("Data added successfully!") : ""
 

@@ -8,6 +8,7 @@ import { auth, db, listenToItems } from '../firebase/firebase';
 import { categorylist, type itemprobes } from '../constants';
 import { addedDate } from '../../lib/items';
 import { renderFormatted, stripFormatting, truncateFormatted } from '../../lib/richText';
+import { itemIdsOf, trackItems } from '../../lib/itemHistory';
 import { convertDriveUrl } from '../../lib/driveUrl';
 import Editform from '../Components/Editform';
 import MondayPicker from '../Components/MondayPicker';
@@ -176,7 +177,7 @@ const Page = () => {
         if (!item.id || restoring) return
         setRestoring(item.id)
         try {
-            await update(ref(db, `items/${item.id}`), { wtw_status: null })
+            await trackItems([item.id], 'Added back to WTW', () => update(ref(db, `items/${item.id}`), { wtw_status: null }))
         } catch (error) {
             console.error('Adding the item back failed:', error)
             alert('Could not add the item back. Please try again.')
@@ -231,7 +232,7 @@ const Page = () => {
         })
         if (!Object.keys(updates).length) return
         try {
-            await update(ref(db), updates)
+            await trackItems(itemIdsOf(updates), 'Reordered in WTW', () => update(ref(db), updates))
         } catch (error) {
             console.error('Saving order failed:', error)
             alert('Could not save the new order. Please try again.')
@@ -249,7 +250,7 @@ const Page = () => {
     const setWeight = async (item: itemprobes, weight: number) => {
         if (!item.id || !Number.isFinite(weight) || weight === item.wtwWeight) return
         try {
-            await update(ref(db, `items/${item.id}`), { wtwWeight: weight })
+            await trackItems([item.id], 'Changed WTW order', () => update(ref(db, `items/${item.id}`), { wtwWeight: weight }))
         } catch (error) {
             console.error('Saving weight failed:', error)
             alert('Could not save the weight. Please try again.')
@@ -259,7 +260,7 @@ const Page = () => {
     const setSingle = async (item: itemprobes, single: boolean) => {
         if (!item.id || single === !!item.wtwSingle) return
         try {
-            await update(ref(db, `items/${item.id}`), { wtwSingle: single })
+            await trackItems([item.id], 'Changed WTW layout', () => update(ref(db, `items/${item.id}`), { wtwSingle: single }))
         } catch (error) {
             console.error('Saving single row failed:', error)
             alert('Could not save the single row setting. Please try again.')
@@ -269,7 +270,7 @@ const Page = () => {
     const setBanner = async (item: itemprobes, banner: boolean) => {
         if (!item.id || banner === !!item.wtwBanner) return
         try {
-            await update(ref(db, `items/${item.id}`), { wtwBanner: banner })
+            await trackItems([item.id], banner ? 'Made WTW banner' : 'Removed WTW banner', () => update(ref(db, `items/${item.id}`), { wtwBanner: banner }))
         } catch (error) {
             console.error('Saving banner failed:', error)
             alert('Could not save the banner setting. Please try again.')

@@ -7,6 +7,7 @@ import { onAuthStateChanged } from 'firebase/auth';
 import { arrayRemove, arrayUnion, deleteDoc, doc, getDoc, setDoc, updateDoc } from 'firebase/firestore';
 import { format } from 'date-fns';
 import FormattedTextarea from './FormattedTextarea';
+import { trackItems } from '../../lib/itemHistory';
 
 type Props = {
 
@@ -72,7 +73,7 @@ const Viewdata = ({ changeformvisibility, selectedEntry, useremail, readOnly = f
     const add_to_db = ({ date, createdon, title, assigned_to, deadline, description, category, platform, url, img_url, mention, remarks, sm_status }: itemprobes) => {
         const dataRef = ref(db, '/items/' + selectedEntry?.id);
         const newdataRef = push(dataRef);
-        update(dataRef, {
+        trackItems([selectedEntry?.id], 'Edited', () => update(dataRef, {
             date: date,
             createdon: createdon,
             title: title,
@@ -87,7 +88,7 @@ const Viewdata = ({ changeformvisibility, selectedEntry, useremail, readOnly = f
             mention: mention,
             remarks: remarks,
 
-        })
+        }))
             .then(() => {
                 //console.log('Data added successfully!');
                 addToTask({ title, description, url, assigned_to: assign_to, createdon: new Date().toISOString().split('T')[0] })
@@ -134,14 +135,14 @@ const Viewdata = ({ changeformvisibility, selectedEntry, useremail, readOnly = f
         //current_completed_by_list?.push("")
         const dataRef = ref(db, '/items/' + selectedEntry?.id);
         const newdataRef = push(dataRef);
-        update(dataRef, {
+        trackItems([selectedEntry?.id], 'Changed SM status', () => update(dataRef, {
 
 
 
             sm_status: value,
 
 
-        })
+        }))
             .then(() => {
                 //console.log('Data added successfully!');
                 clearform();
@@ -299,7 +300,7 @@ const Viewdata = ({ changeformvisibility, selectedEntry, useremail, readOnly = f
             return;
         }
         const dataRef = ref(db, '/items/' + selectedEntry.id);
-        set(dataRef, null)
+        trackItems([selectedEntry.id], 'Deleted', () => set(dataRef, null))
             .then(() => {
                 alert('Data deleted successfully!');
                 clearform();
@@ -352,7 +353,7 @@ const Viewdata = ({ changeformvisibility, selectedEntry, useremail, readOnly = f
                 const updates: Record<string, any> = {};
                 updates[`items/${key}/sm_status`] = status;
 
-                update(ref(db), updates)
+                trackItems([key], 'Changed SM status', () => update(ref(db), updates))
                     .then(() => {
                         //console.log('sm_status updated successfully!');
                         //get_from_db();
