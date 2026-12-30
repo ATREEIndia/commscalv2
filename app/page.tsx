@@ -16,6 +16,47 @@ import { UserMyAppContext } from "./Context/MyAppContext";
 import { Mail, Users } from "lucide-react";
 import PendingTasksMailer from "./Components/PendingTasksMailer";
 
+
+// ─── Dashboard banner ─────────────────────────────────────────────────────────
+
+/** True when today (IST) falls in the from–until window, both days included.
+ *  A missing side means no limit on that side. Dates are YYYY-MM-DD. */
+function bannerIsActive(from?: string, until?: string, now = Date.now()): boolean {
+  if (from && now < new Date(`${from}T00:00:00+05:30`).getTime()) return false;
+  if (until && now > new Date(`${until}T23:59:59.999+05:30`).getTime()) return false;
+  return true;
+}
+
+/** Turns a Drive share link into a direct image URL (keeps GIFs animated). */
+function driveImageUrl(src: string): string {
+  const id =
+    src.match(/\/file\/d\/([\w-]+)/)?.[1] ??
+    src.match(/[?&]id=([\w-]+)/)?.[1];
+  return id ? `https://lh3.googleusercontent.com/d/${id}` : src;
+}
+
+/**
+ * src:   Google Drive share link ("Anyone with the link"); images and GIFs work.
+ * from:  first day to show, YYYY-MM-DD in IST (optional, default: no start limit).
+ * until: last day to show, YYYY-MM-DD in IST (optional, default: no end limit).
+ */
+function DashboardBanner({ src, from, until }: { src: string; from?: string; until?: string }) {
+  const [failed, setFailed] = useState(false);
+  if (!src.trim() || failed || !bannerIsActive(from, until)) return null;
+  return (
+    <section className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={driveImageUrl(src)}
+        alt="Banner"
+        referrerPolicy="no-referrer"
+        className="w-full h-auto max-h-80 object-cover block"
+        onError={() => setFailed(true)}
+      />
+    </section>
+  );
+}
+
 // ─── Popup component for Overview Items ───────────────────────────────────────
 
 
@@ -660,6 +701,11 @@ export default function Home() {
               </div>
             </section>}
 
+          {/* ── Banner ──  1920 × 384 px, a 5:1 ratio*/}
+          <DashboardBanner src='https://drive.google.com/file/d/1N84EdsNqdM9sMPdOttPbDLAyzdkR9Y19/view?usp=drive_link'
+             from="2026-12-30"  until="2027-01-04"
+          />
+
           {/* ── Overview / Items ── */}
           <section className="bg-white rounded-2xl border border-gray-100 shadow-sm">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between p-4 sm:p-5 border-b border-gray-100 gap-3">
@@ -747,15 +793,15 @@ export default function Home() {
                   <h2 className="font-semibold text-gray-800">Instructions</h2>
 
                 </div>
-                
+
 
 
 
 
               </div>
               <div className="flex flex-col sm:flex-row sm:items-center justify-between p-4 sm:p-5 border-b border-gray-100 gap-3" >
-                  
-                </div>
+
+              </div>
             </section>
           </div>
 
